@@ -4,9 +4,12 @@ import {
   ArrowLeft,
   Calendar,
   Camera,
+  Check,
+  CheckCheck,
   CheckCircle2,
   Clock,
   Contrast,
+  Copy,
   Download,
   FileText,
   Lock,
@@ -16,8 +19,10 @@ import {
   Phone,
   Plus,
   Printer,
+  RefreshCw,
   Search,
   Send,
+  Settings,
   Sliders,
   Upload,
   X,
@@ -49,7 +54,15 @@ import {
   todayISO,
 } from '../lib/formatters';
 import { compressFileToSafeDataUrl } from '../lib/imageCompression';
-import { formatSentDateTimeFR, stripRecallAppointmentTag } from '../lib/smsReminders';
+import {
+  fetchWhatsAppMessageStatuses,
+  type WhatsAppMessageStatusesResponse,
+} from '../lib/smsGateway';
+import {
+  buildWhatsAppUrl,
+  formatSentDateTimeFR,
+  stripRecallAppointmentTag,
+} from '../lib/smsReminders';
 import {
   canAccessSection,
   ClinicalNote,
@@ -59,6 +72,7 @@ import {
   MedicalDocument,
   Patient,
   PatientImaging,
+  Recall,
   ToothRecord,
   TreatmentPlan,
   TreatmentPlanItem,
@@ -113,6 +127,7 @@ export const PatientsView: React.FC = () => {
     actualRole,
     activeRole,
     staffProfile,
+    clinicSettings,
     patients,
     clinicalActs,
     appointments,
@@ -131,7 +146,9 @@ export const PatientsView: React.FC = () => {
     saveRecord,
     incrementCounter,
     setPrintableDoc,
+    gatewayCapabilities,
     sendAppointmentReminder,
+    contactPatientDirect,
     setActiveSection,
     logActivity,
     showToast,
@@ -143,9 +160,18 @@ export const PatientsView: React.FC = () => {
   const [page, setPage] = useState(1);
   const PAGE_SIZE = 50;
   const [activeTab, setActiveTab] = useState<
-    'odontogram' | 'timeline' | 'notes' | 'history' | 'imaging' | 'finance' | 'sms'
+    'odontogram' | 'timeline' | 'notes' | 'history' | 'imaging' | 'finance' | 'sms' | 'messages'
   >('odontogram');
   const [sendingAptAction, setSendingAptAction] = useState<string | null>(null);
+  const [sendingDirectChannel, setSendingDirectChannel] = useState<'SMS' | 'WhatsApp' | 'Appel' | null>(null);
+  const [waStatusesRes, setWaStatusesRes] = useState<WhatsAppMessageStatusesResponse | null>(null);
+  const [syncingWaStatuses, setSyncingWaStatuses] = useState(false);
+  const [includeWaFallbackLinks, setIncludeWaFallbackLinks] = useState(false);
+  const [copiedWamid, setCopiedWamid] = useState<string | null>(null);
+  const [showWaComposeModal, setShowWaComposeModal] = useState(false);
+  const [waComposeText, setWaComposeText] = useState('');
+  const [waComposeError, setWaComposeError] = useState<string | null>(null);
+  const [sendingWaCompose, setSendingWaCompose] = useState(false);
   const [showQuickCaptureModal, setShowQuickCaptureModal] = useState(false);
   const [annotateTargetImage, setAnnotateTargetImage] = useState<PatientImaging | null>(null);
   const [captureInitialCategory, setCaptureInitialCategory] = useState<ImagingCategory>('Photo Clinique');
@@ -215,6 +241,87 @@ export const PatientsView: React.FC = () => {
   );
   const selectedPatientIdValue = selectedPatient?.id || '';
 
+  const openWaComposeModal = () => {
+    if (!selectedPatient || !permissions.canManageRecalls) return;
+    if (!selectedPatient.phone?.trim()) {
+      showToast('Aucun numéro de téléphone enregistré sur cette fiche patient.', 'error');
+      return;
+    }
+    const patientLabel =
+      selectedPatient.fullName || `${selectedPatient.firstName} ${selectedPatient.lastName}`.trim();
+    const clinicName = clinicSettings?.clinicName || 'Cabinet Dentaire Dr. Sara Bchi';
+    const clinicPhone = clinicSettings?.phone || '+212603710593';
+    setWaComposeText(
+      `Bonjour ${patientLabel}, message du ${clinicName}. Pour toute question ou prise de rendez-vous, contactez-nous au ${clinicPhone}.`
+    );
+    setWaComposeError(null);
+    setShowWaComposeModal(true);
+  };
+
+  const handleConfirmWaComposeSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedPatient || sendingWaCompose) return;
+    const trimmed = waComposeText.trim();
+    if (!trimmed) {
+      setWaComposeError('Veuillez saisir un message avant l’envoi.');
+      return;
+    }
+    setSendingWaCompose(true);
+    setWaComposeError(null);
+    try {
+      const ok = await contactPatientDirect(selectedPatient, 'WhatsApp', trimmed);
+      if (!ok) return;
+      const patientLabel =
+        selectedPatient.fullName || `${selectedPatient.firstName} ${selectedPatient.lastName}`.trim();
+      showToast(
+        gatewayCapabilities.whatsappConfigured
+          ? `Message WhatsApp API envoyé à ${patientLabel}.`
+          : `WhatsApp ouvert pour ${patientLabel} (lien wa.me).`,
+        'success'
+      );
+      setShowWaComposeModal(false);
+    } catch (err) {
+      setWaComposeError(
+        err instanceof Error ? err.message : "Échec d'envoi du message WhatsApp."
+      );
+    } finally {
+      setSendingWaCompose(false);
+    }
+  };
+
+  const handleDirectPatientContact = async (channel: 'WhatsApp' | 'SMS' | 'Appel') => {
+    if (!selectedPatient || !permissions.canManageRecalls || sendingDirectChannel) return;
+    if (!selectedPatient.phone?.trim()) {
+      showToast('Aucun numéro de téléphone enregistré sur cette fiche patient.', 'error');
+      return;
+    }
+    if (channel === 'WhatsApp') {
+      openWaComposeModal();
+      return;
+    }
+    setSendingDirectChannel(channel);
+    try {
+      const ok = await contactPatientDirect(selectedPatient, channel);
+      if (!ok) return;
+      const patientLabel =
+        selectedPatient.fullName || `${selectedPatient.firstName} ${selectedPatient.lastName}`.trim();
+      if (channel === 'SMS') {
+        showToast(
+          gatewayCapabilities.smsConfigured
+            ? `SMS envoyé à ${patientLabel}.`
+            : `Messages (SMS) ouvert pour ${patientLabel} et journalisé.`,
+          'success'
+        );
+      } else {
+        showToast(`Appel initié vers ${patientLabel} (${selectedPatient.phone}).`, 'info');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : `Échec du contact ${channel}.`, 'error');
+    } finally {
+      setSendingDirectChannel(null);
+    }
+  };
+
   useEffect(() => {
     if (actsCatalog.length > 0 && !actsCatalog.some((a) => a.name === noteForm.actName)) {
       setNoteForm((prev) => ({
@@ -283,7 +390,7 @@ export const PatientsView: React.FC = () => {
     if (
       (activeTab === 'imaging' && !permissions.canAccessImaging) ||
       (activeTab === 'finance' && !permissions.canViewFinancialTotals) ||
-      (activeTab === 'sms' && !permissions.canManageRecalls)
+      ((activeTab === 'sms' || activeTab === 'messages') && !permissions.canManageRecalls)
     ) {
       setActiveTab('odontogram');
     }
@@ -835,6 +942,92 @@ export const PatientsView: React.FC = () => {
       );
   }, [recalls, selectedPatient]);
 
+  const patientWhatsAppAllMessages = useMemo(
+    () => patientReminderHistory.filter((r) => r.channel === 'WhatsApp'),
+    [patientReminderHistory]
+  );
+
+  const patientWhatsAppApiMessages = useMemo(
+    () =>
+      patientWhatsAppAllMessages.filter(
+        (r) =>
+          Boolean(r.providerMessageId) ||
+          r.deliveryStatus === 'Envoyé' ||
+          r.deliveryStatus === 'Délivré' ||
+          r.deliveryStatus === 'Lu' ||
+          r.deliveryStatus === 'Échec' ||
+          (r.reason || '').toLowerCase().includes('api')
+      ),
+    [patientWhatsAppAllMessages]
+  );
+
+  const patientWhatsAppFallbackCount = Math.max(
+    0,
+    patientWhatsAppAllMessages.length - patientWhatsAppApiMessages.length
+  );
+
+  const displayedWhatsAppMessages = includeWaFallbackLinks
+    ? patientWhatsAppAllMessages
+    : patientWhatsAppApiMessages;
+
+  useEffect(() => {
+    if (!selectedPatientIdValue || activeTab !== 'messages' || !permissions.canManageRecalls) return;
+    let cancelled = false;
+
+    const syncNow = async () => {
+      const ids = patientWhatsAppApiMessages
+        .map((m) => m.providerMessageId || '')
+        .filter((id) => Boolean(id) && !id.startsWith('wa-api-'));
+      const res = await fetchWhatsAppMessageStatuses(ids);
+      if (cancelled || !res) return;
+      setWaStatusesRes(res);
+
+      const rank: Record<string, number> = {
+        'Non envoyé': 0,
+        Envoyé: 1,
+        Délivré: 2,
+        Lu: 3,
+        Échec: 4,
+      };
+      for (const msg of patientWhatsAppApiMessages) {
+        if (!msg.providerMessageId) continue;
+        const live = res.statuses[msg.providerMessageId];
+        if (!live) continue;
+        const nextDelivery: 'Envoyé' | 'Délivré' | 'Lu' | 'Échec' =
+          live.status === 'read'
+            ? 'Lu'
+            : live.status === 'delivered'
+            ? 'Délivré'
+            : live.status === 'failed'
+            ? 'Échec'
+            : 'Envoyé';
+        if (
+          nextDelivery !== msg.deliveryStatus &&
+          (nextDelivery === 'Échec' || (rank[nextDelivery] ?? 0) > (rank[msg.deliveryStatus] ?? 0))
+        ) {
+          void saveRecord('recalls', msg.id, { deliveryStatus: nextDelivery }, false).catch(() => {
+            // Ignorer silencieusement si hors ligne ou lecture seule
+          });
+        }
+      }
+    };
+
+    void syncNow();
+    const timer = window.setInterval(() => {
+      void syncNow();
+    }, 12000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [
+    selectedPatientIdValue,
+    activeTab,
+    permissions.canManageRecalls,
+    patientWhatsAppApiMessages,
+    saveRecord,
+  ]);
+
   const patientUpcomingAppointments = useMemo(() => {
     if (!selectedPatient) return [];
     const today = todayISO();
@@ -869,9 +1062,19 @@ export const PatientsView: React.FC = () => {
       const ok = await sendAppointmentReminder(apt, channel, { isAuto: false });
       if (ok) {
         if (channel === 'SMS') {
-          showToast(`Rappel SMS envoyé à ${apt.patientName}.`, 'success');
+          showToast(
+            gatewayCapabilities.smsConfigured
+              ? `Rappel SMS envoyé à ${apt.patientName}.`
+              : `Messages (SMS) ouvert pour ${apt.patientName} et journalisé.`,
+            'success'
+          );
         } else if (channel === 'WhatsApp') {
-          showToast(`WhatsApp ouvert pour ${apt.patientName}.`, 'success');
+          showToast(
+            gatewayCapabilities.whatsappConfigured
+              ? `Rappel WhatsApp API envoyé à ${apt.patientName}.`
+              : `WhatsApp ouvert pour ${apt.patientName}.`,
+            'success'
+          );
         } else {
           showToast(`Appel lancé vers ${apt.patientName}.`, 'success');
         }
@@ -1549,6 +1752,52 @@ export const PatientsView: React.FC = () => {
                 </div>
               </div>
             )}
+            {permissions.canManageRecalls && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={!selectedPatient.phone?.trim() || Boolean(sendingDirectChannel)}
+                  onClick={() => void handleDirectPatientContact('WhatsApp')}
+                  title={
+                    selectedPatient.phone?.trim()
+                      ? `Contacter ${selectedPatient.firstName} par WhatsApp`
+                      : 'Ajoutez un numéro de téléphone dans la fiche patient'
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-2 text-xs font-semibold text-white transition-colors disabled:opacity-45 whitespace-nowrap min-h-[40px]"
+                >
+                  <MessageCircle className="h-3.5 w-3.5 shrink-0" />
+                  <span>{sendingDirectChannel === 'WhatsApp' ? 'WA...' : 'WhatsApp'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!selectedPatient.phone?.trim() || Boolean(sendingDirectChannel)}
+                  onClick={() => void handleDirectPatientContact('SMS')}
+                  title={
+                    selectedPatient.phone?.trim()
+                      ? `Envoyer un SMS à ${selectedPatient.firstName}`
+                      : 'Ajoutez un numéro de téléphone dans la fiche patient'
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 px-3 py-2 text-xs font-semibold text-white transition-colors disabled:opacity-45 whitespace-nowrap min-h-[40px]"
+                >
+                  <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+                  <span>{sendingDirectChannel === 'SMS' ? 'SMS...' : 'Messages'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!selectedPatient.phone?.trim() || Boolean(sendingDirectChannel)}
+                  onClick={() => void handleDirectPatientContact('Appel')}
+                  title={
+                    selectedPatient.phone?.trim()
+                      ? `Appeler ${selectedPatient.phone}`
+                      : 'Ajoutez un numéro de téléphone dans la fiche patient'
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 transition-colors disabled:opacity-45 whitespace-nowrap min-h-[40px]"
+                >
+                  <Phone className="h-3.5 w-3.5 shrink-0" />
+                  <span>Appeler</span>
+                </button>
+              </div>
+            )}
             {permissions.canUploadImaging && (
               <button
                 type="button"
@@ -1599,7 +1848,10 @@ export const PatientsView: React.FC = () => {
                 ? ([['finance', `Plans, Factures & Docs (${patientPlans.length} / ${patientInvoices.length})`]] as const)
                 : []),
               ...(permissions.canManageRecalls
-                ? ([['sms', `Rappels (${patientReminderHistory.length})`]] as const)
+                ? ([
+                    ['sms', `Rappels (${patientReminderHistory.length})`],
+                    ['messages', `Historique des messages (${patientWhatsAppApiMessages.length})`],
+                  ] as const)
                 : []),
             ] as const
           ).map(([id, label]) => (
@@ -2556,6 +2808,363 @@ export const PatientsView: React.FC = () => {
         </div>
       )}
 
+      {activeTab === 'messages' && (
+        <div className="space-y-4">
+          {/* En-tête + Statut Webhook Meta + Actions */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <MessageCircle className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Historique des messages WhatsApp (API Meta)
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Trace des messages WhatsApp envoyés manuellement via l&apos;API pour ce patient, avec accusés de réception Webhook (Envoyé / Délivré / Lu).
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={syncingWaStatuses}
+                  onClick={async () => {
+                    setSyncingWaStatuses(true);
+                    try {
+                      const ids = patientWhatsAppApiMessages
+                        .map((m) => m.providerMessageId || '')
+                        .filter((id) => Boolean(id) && !id.startsWith('wa-api-'));
+                      const res = await fetchWhatsAppMessageStatuses(ids);
+                      if (res) {
+                        setWaStatusesRes(res);
+                        let updatedCount = 0;
+                        const rank: Record<string, number> = {
+                          'Non envoyé': 0,
+                          Envoyé: 1,
+                          Délivré: 2,
+                          Lu: 3,
+                          Échec: 4,
+                        };
+                        for (const msg of patientWhatsAppApiMessages) {
+                          if (!msg.providerMessageId) continue;
+                          const live = res.statuses[msg.providerMessageId];
+                          if (!live) continue;
+                          const nextDelivery: 'Envoyé' | 'Délivré' | 'Lu' | 'Échec' =
+                            live.status === 'read'
+                              ? 'Lu'
+                              : live.status === 'delivered'
+                              ? 'Délivré'
+                              : live.status === 'failed'
+                              ? 'Échec'
+                              : 'Envoyé';
+                          if (
+                            nextDelivery !== msg.deliveryStatus &&
+                            (nextDelivery === 'Échec' ||
+                              (rank[nextDelivery] ?? 0) > (rank[msg.deliveryStatus] ?? 0))
+                          ) {
+                            await saveRecord(
+                              'recalls',
+                              msg.id,
+                              { deliveryStatus: nextDelivery },
+                              false
+                            );
+                            updatedCount += 1;
+                          }
+                        }
+                        showToast(
+                          updatedCount > 0
+                            ? `${updatedCount} statut(s) WhatsApp mis à jour via Webhook Meta.`
+                            : 'Statuts WhatsApp actualisés.',
+                          'success'
+                        );
+                      } else {
+                        showToast("Impossible de joindre le serveur pour les statuts Webhook.", 'error');
+                      }
+                    } finally {
+                      setSyncingWaStatuses(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${syncingWaStatuses ? 'animate-spin' : ''}`} />
+                  <span>{syncingWaStatuses ? 'Actualisation...' : 'Actualiser les statuts'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!selectedPatient.phone?.trim()}
+                  onClick={openWaComposeModal}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  <span>Envoyer message WhatsApp</span>
+                </button>
+              </div>
+            </div>
+
+            {/* État Webhook Meta */}
+            <div
+              className={`rounded-lg border px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                waStatusesRes?.webhookStatus.webhookConfigured
+                  ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200'
+                  : 'border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {waStatusesRes?.webhookStatus.webhookConfigured ? (
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                ) : (
+                  <Clock className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                )}
+                <span>
+                  {waStatusesRes?.webhookStatus.webhookConfigured
+                    ? `Webhook Meta configuré — suivi en temps réel (Envoyé → Délivré → Lu)${
+                        waStatusesRes.webhookStatus.lastWebhookAt
+                          ? ` · Dernier callback : ${formatSentDateTimeFR(
+                              waStatusesRes.webhookStatus.lastWebhookAt
+                            )}`
+                          : ''
+                      }.`
+                    : "Webhook Meta non configuré — les messages envoyés via l'API affichent le statut « Envoyé ». Configurez WHATSAPP_WEBHOOK_VERIFY_TOKEN et l'URL publique dans Paramètres → Messagerie pour suivre « Délivré » et « Lu »."}
+                </span>
+              </div>
+              {!waStatusesRes?.webhookStatus.webhookConfigured && permissions.canManageStaffAndSettings && (
+                <button
+                  type="button"
+                  onClick={() => setActiveSection('settings')}
+                  className="inline-flex items-center gap-1 rounded-md border border-amber-300 dark:border-amber-700 bg-white/80 dark:bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-amber-900 dark:text-amber-200 hover:bg-white"
+                >
+                  <Settings className="h-3 w-3" />
+                  <span>Paramètres → Messagerie</span>
+                </button>
+              )}
+            </div>
+
+            {/* Compteurs rapides */}
+            {(() => {
+              const resolveLiveStatus = (msg: Recall): Recall['deliveryStatus'] => {
+                const live = msg.providerMessageId
+                  ? waStatusesRes?.statuses?.[msg.providerMessageId]
+                  : undefined;
+                if (!live) return msg.deliveryStatus;
+                if (live.status === 'read') return 'Lu';
+                if (live.status === 'delivered') {
+                  return msg.deliveryStatus === 'Lu' ? 'Lu' : 'Délivré';
+                }
+                if (live.status === 'failed') return 'Échec';
+                return msg.deliveryStatus === 'Non envoyé' ? 'Envoyé' : msg.deliveryStatus;
+              };
+              const counts = patientWhatsAppApiMessages.reduce(
+                (acc, m) => {
+                  const st = resolveLiveStatus(m);
+                  if (st === 'Lu') acc.read += 1;
+                  else if (st === 'Délivré') acc.delivered += 1;
+                  else if (st === 'Échec') acc.failed += 1;
+                  else acc.sent += 1;
+                  return acc;
+                },
+                { sent: 0, delivered: 0, read: 0, failed: 0 }
+              );
+
+              return (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/40 px-3 py-2">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">Total API</p>
+                    <p className="text-base font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                      {patientWhatsAppApiMessages.length}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/40 px-3 py-2">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">Envoyés (✓)</p>
+                    <p className="text-base font-bold font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                      {counts.sent}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20 px-3 py-2">
+                    <p className="text-[11px] text-emerald-700 dark:text-emerald-400">Délivrés (✓✓)</p>
+                    <p className="text-base font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-300">
+                      {counts.delivered}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-sky-200/80 dark:border-sky-900/60 bg-sky-50/50 dark:bg-sky-950/20 px-3 py-2">
+                    <p className="text-[11px] text-sky-700 dark:text-sky-400">
+                      Lus (✓✓ bleu){counts.failed > 0 ? ` · ${counts.failed} échec` : ''}
+                    </p>
+                    <p className="text-base font-bold font-mono tabular-nums text-sky-700 dark:text-sky-300">
+                      {counts.read}
+                    </p>
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
+
+          {/* Liste chronologique des messages WhatsApp */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Journal chronologique ({displayedWhatsAppMessages.length})
+              </h4>
+              {patientWhatsAppFallbackCount > 0 && (
+                <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeWaFallbackLinks}
+                    onChange={(e) => setIncludeWaFallbackLinks(e.target.checked)}
+                    className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                  />
+                  <span>Inclure les liens wa.me ({patientWhatsAppFallbackCount})</span>
+                </label>
+              )}
+            </div>
+
+            {displayedWhatsAppMessages.length === 0 ? (
+              <div className="py-10 text-center space-y-2">
+                <MessageCircle className="h-8 w-8 mx-auto text-slate-300 dark:text-slate-600" />
+                <p className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                  Aucun message WhatsApp envoyé via l&apos;API pour {selectedPatient.firstName} {selectedPatient.lastName}.
+                </p>
+                <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                  Utilisez le bouton « Envoyer message WhatsApp » ci-dessus ou depuis la vue Rendez-vous pour tracer vos envois API ici.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {displayedWhatsAppMessages.map((msg) => {
+                  const messageBody = stripRecallAppointmentTag(msg.notes);
+                  const live = msg.providerMessageId
+                    ? waStatusesRes?.statuses?.[msg.providerMessageId]
+                    : undefined;
+                  const effectiveStatus: Recall['deliveryStatus'] = live
+                    ? live.status === 'read'
+                      ? 'Lu'
+                      : live.status === 'delivered'
+                      ? msg.deliveryStatus === 'Lu'
+                        ? 'Lu'
+                        : 'Délivré'
+                      : live.status === 'failed'
+                      ? 'Échec'
+                      : msg.deliveryStatus === 'Non envoyé'
+                      ? 'Envoyé'
+                      : msg.deliveryStatus
+                    : msg.deliveryStatus;
+
+                  const isRead = effectiveStatus === 'Lu';
+                  const isDelivered = effectiveStatus === 'Délivré';
+                  const isSent = effectiveStatus === 'Envoyé';
+                  const isFailed = effectiveStatus === 'Échec';
+
+                  return (
+                    <div
+                      key={msg.id}
+                      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/30 p-4 space-y-2.5 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <span className="inline-flex items-center gap-1 rounded-md bg-emerald-100/80 dark:bg-emerald-950/70 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
+                            <MessageCircle className="h-3 w-3" />
+                            <span>{effectiveStatus === 'Non envoyé' ? 'WhatsApp (wa.me)' : 'WhatsApp API'}</span>
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                            {formatSentDateTimeFR(msg.lastSentAt || msg.dueDate)}
+                          </span>
+                          <span className="text-slate-300 dark:text-slate-600">·</span>
+                          <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                            {msg.reason}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                            {msg.patientPhone || selectedPatient.phone}
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-0.5 text-[11px] font-semibold ${
+                              isRead
+                                ? 'border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300'
+                                : isDelivered
+                                ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                : isSent
+                                ? 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200'
+                                : isFailed
+                                ? 'border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                                : 'border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                            }`}
+                          >
+                            {isRead || isDelivered ? (
+                              <CheckCheck className="h-3.5 w-3.5" />
+                            ) : isSent ? (
+                              <Check className="h-3.5 w-3.5" />
+                            ) : isFailed ? (
+                              <AlertTriangle className="h-3.5 w-3.5" />
+                            ) : (
+                              <Clock className="h-3.5 w-3.5" />
+                            )}
+                            <span>
+                              {effectiveStatus === 'Non envoyé' ? 'Lien wa.me' : effectiveStatus}
+                            </span>
+                          </span>
+                        </div>
+                      </div>
+
+                      {messageBody && (
+                        <div className="rounded-lg border border-emerald-200/70 dark:border-emerald-900/50 bg-[#E7FFDB] dark:bg-emerald-950/40 px-3.5 py-2.5 text-xs text-slate-800 dark:text-slate-100 leading-relaxed whitespace-pre-wrap">
+                          {messageBody}
+                        </div>
+                      )}
+
+                      {isFailed && live?.errorMessage && (
+                        <p className="text-[11px] text-rose-700 dark:text-rose-300">
+                          Erreur Meta {live.errorCode ? `(${live.errorCode}) ` : ''}: {live.errorMessage}
+                        </p>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                        <div className="flex flex-wrap items-center gap-3">
+                          <span className={isSent || isDelivered || isRead ? 'font-medium text-slate-700 dark:text-slate-200' : ''}>
+                            ✓ Envoyé{live?.sentAt ? ` (${formatSentDateTimeFR(live.sentAt)})` : ''}
+                          </span>
+                          <span className={isDelivered || isRead ? 'font-medium text-emerald-700 dark:text-emerald-300' : 'opacity-50'}>
+                            ✓✓ Délivré{live?.deliveredAt ? ` (${formatSentDateTimeFR(live.deliveredAt)})` : ''}
+                          </span>
+                          <span className={isRead ? 'font-semibold text-sky-700 dark:text-sky-300' : 'opacity-50'}>
+                            ✓✓ Lu{live?.readAt ? ` (${formatSentDateTimeFR(live.readAt)})` : ''}
+                          </span>
+                        </div>
+
+                        {msg.providerMessageId && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                                void navigator.clipboard.writeText(msg.providerMessageId || '');
+                                setCopiedWamid(msg.id);
+                                window.setTimeout(() => setCopiedWamid(null), 2000);
+                              }
+                            }}
+                            title="Copier l'identifiant Meta (wamid)"
+                            className="inline-flex items-center gap-1 font-mono text-[10px] text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                          >
+                            <Copy className="h-3 w-3" />
+                            <span>
+                              {copiedWamid === msg.id
+                                ? 'ID copié'
+                                : `ID ${msg.providerMessageId.slice(0, 18)}${
+                                    msg.providerMessageId.length > 18 ? '…' : ''
+                                  }`}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Modals */}
       {quoteTeeth && quoteTeeth.length > 0 && selectedPatient && (
         <OdontogramQuoteModal
@@ -2621,6 +3230,149 @@ export const PatientsView: React.FC = () => {
           onClose={() => setShowPatientModal(false)}
           onSubmit={handleSavePatient}
         />
+      )}
+
+      {showWaComposeModal && selectedPatient && (
+        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/55 dark:bg-slate-950/80 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
+          <div className="my-auto w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <MessageCircle className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                  <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                    Envoyer un message WhatsApp
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  {selectedPatient.firstName} {selectedPatient.lastName} ·{' '}
+                  <span className="font-mono">{selectedPatient.phone}</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowWaComposeModal(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmWaComposeSend} className="mt-4 space-y-3 text-xs">
+              <div className="rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-emerald-900 dark:text-emerald-200">
+                  {gatewayCapabilities.whatsappConfigured
+                    ? 'Envoi direct via WhatsApp Business API (Meta)'
+                    : 'Passerelle Meta non configurée : ouverture via lien wa.me'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  {
+                    label: 'Accueil / Contact',
+                    text: `Bonjour ${selectedPatient.firstName} ${selectedPatient.lastName}, message du ${
+                      clinicSettings?.clinicName || 'Cabinet Dentaire Dr. Sara Bchi'
+                    }. Pour toute question, contactez-nous au ${
+                      clinicSettings?.phone || '+212603710593'
+                    }.`,
+                  },
+                  {
+                    label: 'Suivi post-soin',
+                    text: `Bonjour ${selectedPatient.firstName} ${selectedPatient.lastName}, nous espérons que vous vous portez bien suite à votre soin au ${
+                      clinicSettings?.clinicName || 'Cabinet Dentaire Dr. Sara Bchi'
+                    }. N'hésitez pas à nous appeler au ${
+                      clinicSettings?.phone || '+212603710593'
+                    } si besoin.`,
+                  },
+                  {
+                    label: 'Contrôle semestriel',
+                    text: `Bonjour ${selectedPatient.firstName} ${selectedPatient.lastName}, il est temps de planifier votre contrôle dentaire au ${
+                      clinicSettings?.clinicName || 'Cabinet Dentaire Dr. Sara Bchi'
+                    }. Contactez-nous au ${clinicSettings?.phone || '+212603710593'}.`,
+                  },
+                ].map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => setWaComposeText(preset.text)}
+                    className="rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Contenu du message
+                </label>
+                <textarea
+                  rows={4}
+                  value={waComposeText}
+                  onChange={(e) => setWaComposeText(e.target.value)}
+                  maxLength={900}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-xs leading-relaxed"
+                />
+              </div>
+
+              <div>
+                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                  Prévisualisation WhatsApp
+                </p>
+                <div className="rounded-xl border border-emerald-200/80 dark:border-emerald-900/50 bg-[#E7FFDB] dark:bg-emerald-950/50 px-3.5 py-2.5 text-xs text-slate-900 dark:text-slate-100 whitespace-pre-wrap">
+                  {waComposeText.trim() || 'Saisissez un message...'}
+                </div>
+              </div>
+
+              {waComposeError && (
+                <div className="rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-rose-700 dark:text-rose-300 space-y-1">
+                  <p>{waComposeError}</p>
+                  {selectedPatient.phone &&
+                    (() => {
+                      const backupUrl = buildWhatsAppUrl(
+                        selectedPatient.phone,
+                        waComposeText.trim()
+                      );
+                      return backupUrl ? (
+                        <a
+                          href={backupUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 font-semibold underline text-emerald-700 dark:text-emerald-300"
+                        >
+                          Ouvrir manuellement sur WhatsApp (wa.me)
+                        </a>
+                      ) : null;
+                    })()}
+                </div>
+              )}
+
+              <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setShowWaComposeModal(false)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-3.5 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={sendingWaCompose || !waComposeText.trim()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-4 py-2 font-semibold text-white disabled:opacity-55"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  <span>
+                    {sendingWaCompose
+                      ? 'Envoi...'
+                      : gatewayCapabilities.whatsappConfigured
+                      ? 'Envoyer via WhatsApp API'
+                      : 'Ouvrir WhatsApp'}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
 
       {showNoteModal && (

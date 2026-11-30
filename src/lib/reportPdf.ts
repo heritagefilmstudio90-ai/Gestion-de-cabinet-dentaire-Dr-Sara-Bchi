@@ -128,7 +128,7 @@ export function exportFinancialReportPdf(input: FinancialReportPdfInput): string
   const clinicName = sanitizePdfText(input.clinicSettings?.clinicName || 'Cabinet Dentaire Dr. Sara Bchi');
   const clinicSubtitle = sanitizePdfText(input.clinicSettings?.subtitle || 'Chirurgien - Dentiste');
   const clinicAddress = sanitizePdfText(input.clinicSettings?.address || '');
-  const clinicPhone = sanitizePdfText(input.clinicSettings?.phone || '+212 532 101 351');
+  const clinicPhone = sanitizePdfText(input.clinicSettings?.phone || '+212603710593');
   const clinicEmail = sanitizePdfText(input.clinicSettings?.email || '');
   const fiscalParts = [
     input.clinicSettings?.ice ? `ICE: ${input.clinicSettings.ice}` : '',

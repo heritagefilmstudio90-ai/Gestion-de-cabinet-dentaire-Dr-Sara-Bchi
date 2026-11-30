@@ -11,6 +11,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  Globe,
   KeyRound,
   Lock,
   Maximize2,
@@ -18,15 +19,19 @@ import {
   MessageSquare,
   Minimize2,
   Monitor,
+  Phone,
   Plus,
   Printer,
   RefreshCw,
   RotateCcw,
   Search,
   Send,
+  Server,
   ShieldCheck,
+  Smartphone,
   Trash2,
   UserPlus,
+  Wifi,
   X,
 } from 'lucide-react';
 import { useClinic } from '../context/ClinicContext';
@@ -34,21 +39,37 @@ import firebaseConfig from '../../firebase-applet-config.json';
 import { useFullscreen } from '../hooks/useFullscreen';
 import { AccessDeniedView } from './AccessDeniedView';
 import {
-  fetchSystemHealth,
+  clearWebhookDiagnostics,
+  clearWhatsAppServerConfig,
+  DeploymentStatusReport,
+  fetchDeploymentStatus,
+  fetchSystemHealthWithLatency,
+  fetchWebhookDiagnostics,
   GatewayVerificationReport,
+  saveWhatsAppServerConfig,
   sendSmsViaGateway,
   sendWhatsAppViaGateway,
   SystemHealthReport,
+  testWebhookEndpoint,
   verifyMessagingGateways,
+  WebhookDiagnosticsResponse,
+  WebhookTestResult,
 } from '../lib/smsGateway';
+import { getMobileRuntimeDiagnostics, MobileRuntimeDiagnostics } from '../lib/capacitorBridge';
 import { formatStaffDisplayLogin, generateSecurePassword } from '../lib/authIdentifier';
 import { DOCUMENT_TEMPLATES, STOMATOLOGY_MOLECULES } from '../data/dentalCatalog';
 import { formatDateFR, formatMAD, generateSafeId, todayISO } from '../lib/formatters';
 import {
+  buildSmsUri,
+  buildTelUri,
+  buildWhatsAppUrl,
   DEFAULT_SMS_REMINDER_SETTINGS,
   formatSmsReminderMessage,
   isAppointmentDueForSmsReminder,
+  META_TEMPLATE_PRESETS,
+  REMINDER_TEMPLATE_PRESETS,
   resolveSmsReminderSettings,
+  triggerExternalActionLink,
 } from '../lib/smsReminders';
 import {
   canAccessSection,
@@ -2684,6 +2705,7 @@ export const SettingsView: React.FC = () => {
     recalls,
     saveRecord,
     runDueSmsReminders,
+    refreshGatewayCapabilities,
     checkServerConnection,
     logActivity,
     showToast,
@@ -2691,27 +2713,49 @@ export const SettingsView: React.FC = () => {
   const initialSms = resolveSmsReminderSettings(clinicSettings);
   const { isFullscreen, isNativeFullscreen, isExpanded, toggleFullscreen, toggleExpanded } =
     useFullscreen();
-  const [activeTab, setActiveTab] = useState<'general' | 'sms'>('general');
+  const [activeTab, setActiveTab] = useState<'general' | 'messagerie' | 'diagnostics'>('general');
   const [sendingNow, setSendingNow] = useState(false);
   const [sendingTest, setSendingTest] = useState(false);
   const [sendingWhatsAppTest, setSendingWhatsAppTest] = useState(false);
   const [verifyingGateways, setVerifyingGateways] = useState(false);
+  const [savingWhatsAppConfig, setSavingWhatsAppConfig] = useState(false);
+  const [clearingWhatsAppConfig, setClearingWhatsAppConfig] = useState(false);
+  const [metaTokenInput, setMetaTokenInput] = useState('');
+  const [showMetaToken, setShowMetaToken] = useState(false);
   const [gatewayVerifyReport, setGatewayVerifyReport] =
     useState<GatewayVerificationReport | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
   const [checkingDiagnostics, setCheckingDiagnostics] = useState(false);
   const [systemHealth, setSystemHealth] = useState<SystemHealthReport | null>(null);
+  const [backendLatencyMs, setBackendLatencyMs] = useState<number | null>(null);
+  const [backendError, setBackendError] = useState<string | null>(null);
+  const [deploymentStatus, setDeploymentStatus] = useState<DeploymentStatusReport | null>(null);
+  const [mobileDiagnostics, setMobileDiagnostics] = useState<MobileRuntimeDiagnostics>(() =>
+    getMobileRuntimeDiagnostics()
+  );
+  const [webhookDiagnostics, setWebhookDiagnostics] =
+    useState<WebhookDiagnosticsResponse | null>(null);
+  const [webhookChannel, setWebhookChannel] = useState<'whatsapp' | 'sms' | 'twilio'>('whatsapp');
+  const [webhookTargetUrl, setWebhookTargetUrl] = useState<string>('/api/whatsapp/webhook');
+  const [webhookTestMode, setWebhookTestMode] = useState<'get_challenge' | 'post_sample'>(
+    'get_challenge'
+  );
+  const [webhookVerifyTokenInput, setWebhookVerifyTokenInput] = useState<string>('');
+  const [testingWebhook, setTestingWebhook] = useState(false);
+  const [refreshingWebhookLog, setRefreshingWebhookLog] = useState(false);
+  const [clearingWebhookLog, setClearingWebhookLog] = useState(false);
+  const [webhookLogFilter, setWebhookLogFilter] = useState<'all' | 'whatsapp' | 'sms' | 'twilio'>('all');
+  const [liveWebhookPolling, setLiveWebhookPolling] = useState(true);
+  const [webhookTestResult, setWebhookTestResult] = useState<WebhookTestResult | null>(null);
   const [firestoreCheck, setFirestoreCheck] = useState<{
     ok: boolean;
     latencyMs: number;
     error?: string;
   } | null>(null);
   const [testPatientId, setTestPatientId] = useState<string>('');
-  const [testPhone, setTestPhone] = useState<string>(
-    clinicSettings?.phone || '+212 661 00 00 00'
-  );
+  const [testPhone, setTestPhone] = useState<string>(clinicSettings?.phone || '+212603710593');
   const [testResult, setTestResult] = useState<{
-    channel: 'SMS' | 'WhatsApp';
+    channel: 'SMS' | 'WhatsApp' | 'Appel';
     phone: string;
     patientName: string;
     message: string;
@@ -2721,13 +2765,15 @@ export const SettingsView: React.FC = () => {
     delivered: boolean;
     providerId?: string | null;
     waUrl?: string | null;
+    smsUri?: string | null;
+    telUri?: string | null;
     detail?: string;
   } | null>(null);
   const [form, setForm] = useState({
     clinicName: clinicSettings?.clinicName || 'Cabinet Dentaire Dr. Sara Bchi',
     subtitle: clinicSettings?.subtitle || 'Chirurgien - Dentiste',
     address: clinicSettings?.address || '',
-    phone: clinicSettings?.phone || '+212 532 101 351',
+    phone: clinicSettings?.phone || '+212603710593',
     email: clinicSettings?.email || '',
     ice: clinicSettings?.ice || '',
     ifNumber: clinicSettings?.ifNumber || '',
@@ -2743,6 +2789,12 @@ export const SettingsView: React.FC = () => {
     smsEnabled: initialSms.enabled,
     smsHoursBefore: initialSms.hoursBefore,
     smsTemplate: initialSms.template,
+    whatsappPhoneNumberId: initialSms.whatsappPhoneNumberId || '',
+    whatsappGraphVersion: initialSms.whatsappGraphVersion || 'v25.0',
+    whatsappTemplateMode: initialSms.whatsappTemplateMode || 'text',
+    whatsappTemplateName: initialSms.whatsappTemplateName || '',
+    whatsappTemplateLang: initialSms.whatsappTemplateLang || 'fr',
+    whatsappTemplateNoParams: Boolean(initialSms.whatsappTemplateNoParams),
   });
 
   useEffect(() => {
@@ -2752,7 +2804,7 @@ export const SettingsView: React.FC = () => {
       clinicName: clinicSettings.clinicName || 'Cabinet Dentaire Dr. Sara Bchi',
       subtitle: clinicSettings.subtitle || 'Chirurgien - Dentiste',
       address: clinicSettings.address || '',
-      phone: clinicSettings.phone || '+212 532 101 351',
+      phone: clinicSettings.phone || '+212603710593',
       email: clinicSettings.email || '',
       ice: clinicSettings.ice || '',
       ifNumber: clinicSettings.ifNumber || '',
@@ -2768,13 +2820,33 @@ export const SettingsView: React.FC = () => {
       smsEnabled: resolvedSms.enabled,
       smsHoursBefore: resolvedSms.hoursBefore,
       smsTemplate: resolvedSms.template,
+      whatsappPhoneNumberId: resolvedSms.whatsappPhoneNumberId || '',
+      whatsappGraphVersion: resolvedSms.whatsappGraphVersion || 'v25.0',
+      whatsappTemplateMode: resolvedSms.whatsappTemplateMode || 'text',
+      whatsappTemplateName: resolvedSms.whatsappTemplateName || '',
+      whatsappTemplateLang: resolvedSms.whatsappTemplateLang || 'fr',
+      whatsappTemplateNoParams: Boolean(resolvedSms.whatsappTemplateNoParams),
     });
-    if (clinicSettings.phone) {
-      setTestPhone((prev) =>
-        !prev || prev === '+212 661 00 00 00' ? clinicSettings.phone! : prev
-      );
-    }
   }, [clinicSettings]);
+
+  useEffect(() => {
+    const serverPhoneId = systemHealth?.whatsappGateway?.phoneNumberId || '';
+    if (!serverPhoneId) return;
+    setForm((prev) =>
+      prev.whatsappPhoneNumberId ? prev : { ...prev, whatsappPhoneNumberId: serverPhoneId }
+    );
+  }, [systemHealth?.whatsappGateway?.phoneNumberId]);
+
+  const phoneIdLooksLikePhoneNumber = useMemo(() => {
+    const val = form.whatsappPhoneNumberId.trim();
+    if (!val) return false;
+    return (
+      val.startsWith('+') ||
+      val.startsWith('00') ||
+      !/^\d+$/.test(val) ||
+      /^(0[567]\d{8}|212[5-9]\d{8})$/.test(val)
+    );
+  }, [form.whatsappPhoneNumberId]);
 
   const dueSmsAppointments = useMemo(() => {
     const now = new Date();
@@ -2818,7 +2890,7 @@ export const SettingsView: React.FC = () => {
             receiptCounter: 0,
           }),
           clinicName: form.clinicName || 'Cabinet Dentaire Dr. Sara Bchi',
-          phone: form.phone || '+212 532 101 351',
+          phone: form.phone || '+212603710593',
         }
       ),
     [form.smsTemplate, form.clinicName, form.phone, clinicSettings, selectedTestPatientName]
@@ -2829,18 +2901,32 @@ export const SettingsView: React.FC = () => {
   const runFullDiagnostics = async (silent = false) => {
     setCheckingDiagnostics(true);
     try {
-      const [health, fsRes] = await Promise.all([
-        fetchSystemHealth(),
+      const [healthRes, fsRes, deployRes, whDiag] = await Promise.all([
+        fetchSystemHealthWithLatency(),
         checkServerConnection(),
+        fetchDeploymentStatus(),
+        fetchWebhookDiagnostics(webhookLogFilter === 'all' ? undefined : webhookLogFilter),
       ]);
-      setSystemHealth(health);
+      setSystemHealth(healthRes.health);
+      setBackendLatencyMs(healthRes.latencyMs);
+      setBackendError(healthRes.error || null);
       setFirestoreCheck(fsRes);
+      if (deployRes) setDeploymentStatus(deployRes);
+      if (whDiag) setWebhookDiagnostics(whDiag);
+      setMobileDiagnostics(getMobileRuntimeDiagnostics());
+      void refreshGatewayCapabilities();
+
       if (!silent) {
-        if (health?.ok && fsRes.ok) {
-          showToast(`Consoles connectées · Firestore ${fsRes.latencyMs} ms`, 'success');
+        if (healthRes.health?.ok && fsRes.ok) {
+          showToast(
+            `API Backend ${healthRes.latencyMs} ms · Firestore ${fsRes.latencyMs} ms`,
+            'success'
+          );
         } else {
           showToast(
-            fsRes.error || 'Vérification terminée : consultez les statuts ci-dessous.',
+            healthRes.error ||
+              fsRes.error ||
+              'Diagnostic terminé : consultez les détails réseau ci-dessous.',
             'info'
           );
         }
@@ -2850,8 +2936,109 @@ export const SettingsView: React.FC = () => {
     }
   };
 
+  const handleRefreshWebhookLog = async (filterOverride?: 'all' | 'whatsapp' | 'sms' | 'twilio') => {
+    const activeFilter = filterOverride ?? webhookLogFilter;
+    setRefreshingWebhookLog(true);
+    try {
+      const whDiag = await fetchWebhookDiagnostics(
+        activeFilter === 'all' ? undefined : activeFilter
+      );
+      if (whDiag) {
+        setWebhookDiagnostics(whDiag);
+      } else {
+        showToast('Impossible de charger le journal webhook serveur.', 'error');
+      }
+    } finally {
+      setRefreshingWebhookLog(false);
+    }
+  };
+
+  const handleClearWebhookLogs = async () => {
+    if (clearingWebhookLog) return;
+    setClearingWebhookLog(true);
+    try {
+      const cleared = await clearWebhookDiagnostics();
+      if (!cleared) {
+        showToast('Impossible de vider le journal webhook.', 'error');
+        return;
+      }
+      setWebhookDiagnostics((prev) =>
+        prev ? { ...prev, totalCaptured: 0, recentEvents: [] } : prev
+      );
+      showToast('Journal webhook vidé.', 'success');
+    } finally {
+      setClearingWebhookLog(false);
+    }
+  };
+
   useEffect(() => {
-    void fetchSystemHealth().then(setSystemHealth);
+    if (activeTab !== 'diagnostics' || !liveWebhookPolling) return;
+    const channelArg = webhookLogFilter === 'all' ? undefined : webhookLogFilter;
+    const timer = window.setInterval(() => {
+      void fetchWebhookDiagnostics(channelArg).then((wh) => {
+        if (wh) setWebhookDiagnostics(wh);
+      });
+    }, 2500);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [activeTab, liveWebhookPolling, webhookLogFilter]);
+
+  const handleManualWebhookTest = async () => {
+    if (testingWebhook) return;
+    const cleanedUrl = webhookTargetUrl.trim();
+    if (!cleanedUrl) {
+      showToast('Veuillez saisir une URL ou un chemin /api/... à tester.', 'error');
+      return;
+    }
+    setTestingWebhook(true);
+    try {
+      const result = await testWebhookEndpoint({
+        targetUrl: cleanedUrl,
+        channel: webhookChannel,
+        mode: webhookTestMode,
+        verifyTokenOverride: webhookVerifyTokenInput.trim() || undefined,
+      });
+      if (!result) {
+        showToast('Session authentifiée requise pour exécuter le test webhook.', 'error');
+        return;
+      }
+      setWebhookTestResult(result);
+      if (result.recentEvents) {
+        setWebhookDiagnostics((prev) =>
+          prev
+            ? { ...prev, recentEvents: result.recentEvents || prev.recentEvents }
+            : prev
+        );
+      } else {
+        void fetchWebhookDiagnostics().then((wh) => {
+          if (wh) setWebhookDiagnostics(wh);
+        });
+      }
+      if (result.ok) {
+        showToast(
+          `Webhook joignable (HTTP ${result.status} · ${result.latencyMs} ms).`,
+          'success'
+        );
+      } else if (result.redirectedToAuth) {
+        showToast(
+          "L'URL privée ais-dev-... redirige vers Google Auth : testez /api/whatsapp/webhook direct ou l'URL publique ais-pre-...",
+          'info'
+        );
+      } else {
+        showToast(
+          result.error || `Réponse HTTP ${result.status} reçue depuis le webhook.`,
+          'error'
+        );
+      }
+    } finally {
+      setTestingWebhook(false);
+    }
+  };
+
+  useEffect(() => {
+    void runFullDiagnostics(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleSelectTestPatient = (patientId: string) => {
@@ -2868,6 +3055,12 @@ export const SettingsView: React.FC = () => {
       showToast('Veuillez saisir un numéro de téléphone valide pour le test.', 'error');
       return;
     }
+    const nativeSmsUri = buildSmsUri(cleanedPhone, smsPreview);
+    const smsConfigured = Boolean(systemHealth?.smsGateway?.configured);
+    if (!smsConfigured && nativeSmsUri) {
+      triggerExternalActionLink(nativeSmsUri, false);
+    }
+
     setSendingTest(true);
     try {
       const targetName = selectedTestPatientName || 'Patient Test';
@@ -2882,7 +3075,8 @@ export const SettingsView: React.FC = () => {
         minute: '2-digit',
         second: '2-digit',
       });
-      if (!gwRes.ok) {
+      const resolvedSmsUri = gwRes.smsUri || nativeSmsUri;
+      if (!gwRes.ok && smsConfigured) {
         showToast(gwRes.error || "Erreur lors du test d'envoi SMS.", 'error');
         return;
       }
@@ -2893,23 +3087,24 @@ export const SettingsView: React.FC = () => {
         message: smsPreview,
         sentAt: nowTime,
         segments: smsSegmentCount,
-        mode: gwRes.mode,
+        mode: gwRes.delivered ? gwRes.mode : 'messages_natif',
         delivered: gwRes.delivered,
         providerId: gwRes.providerId,
+        smsUri: resolvedSmsUri,
         detail: gwRes.detail,
       });
       logActivity({
         category: 'administration',
         title: gwRes.delivered
           ? `Test SMS réel envoyé (${gwRes.mode})`
-          : "Test d'envoi SMS effectué (mode test)",
+          : 'Test Messages (sms:) lancé (mode test)',
         detail: `Destinataire : ${cleanedPhone} (${targetName}) · ${smsPreview}`,
         section: 'settings',
       });
       showToast(
         gwRes.delivered
           ? `SMS réel expédié vers ${cleanedPhone} (${gwRes.mode}).`
-          : `Test vérifié pour ${cleanedPhone} (passerelle en mode simulation).`,
+          : `Messages (SMS) ouvert pour ${cleanedPhone} en attendant vos clés Twilio.`,
         'success'
       );
     } finally {
@@ -2923,6 +3118,12 @@ export const SettingsView: React.FC = () => {
       showToast('Veuillez saisir un numéro WhatsApp valide pour le test.', 'error');
       return;
     }
+    const fallbackWaUrl = buildWhatsAppUrl(cleanedPhone, smsPreview);
+    const waConfigured = Boolean(systemHealth?.whatsappGateway?.configured);
+    if (!waConfigured && fallbackWaUrl) {
+      triggerExternalActionLink(fallbackWaUrl, true);
+    }
+
     setSendingWhatsAppTest(true);
     try {
       const targetName = selectedTestPatientName || 'Patient Test';
@@ -2934,15 +3135,23 @@ export const SettingsView: React.FC = () => {
         appointmentTime: '10:30',
         actType: 'Consultation de contrôle',
         clinicName: form.clinicName || clinicSettings?.clinicName,
+        templateMode: form.whatsappTemplateMode,
+        templateName: form.whatsappTemplateName.trim() || undefined,
+        templateLang: form.whatsappTemplateLang.trim() || undefined,
+        templateNoParams: form.whatsappTemplateNoParams,
       });
       const nowTime = new Date().toLocaleTimeString('fr-FR', {
         hour: '2-digit',
         minute: '2-digit',
         second: '2-digit',
       });
-      if (!gwRes.ok) {
+      const resolvedWaUrl = gwRes.waUrl || fallbackWaUrl;
+      if (!gwRes.ok && waConfigured) {
         showToast(gwRes.error || "Erreur lors du test d'envoi WhatsApp.", 'error');
         return;
+      }
+      if (waConfigured && !gwRes.delivered && resolvedWaUrl) {
+        triggerExternalActionLink(resolvedWaUrl, true);
       }
       setTestResult({
         channel: 'WhatsApp',
@@ -2951,29 +3160,64 @@ export const SettingsView: React.FC = () => {
         message: smsPreview,
         sentAt: nowTime,
         segments: smsSegmentCount,
-        mode: gwRes.mode,
+        mode: gwRes.delivered ? gwRes.mode : 'wa.me_direct',
         delivered: gwRes.delivered,
         providerId: gwRes.providerId,
-        waUrl: gwRes.waUrl,
+        waUrl: resolvedWaUrl,
         detail: gwRes.detail,
       });
       logActivity({
         category: 'administration',
         title: gwRes.delivered
           ? `Test WhatsApp Business réel envoyé (${gwRes.mode})`
-          : 'Test WhatsApp généré (lien direct wa.me)',
+          : 'Test WhatsApp ouvert (lien direct wa.me)',
         detail: `Destinataire : ${cleanedPhone} (${targetName}) · ${smsPreview}`,
         section: 'settings',
       });
       showToast(
         gwRes.delivered
           ? `Message WhatsApp réel expédié vers ${cleanedPhone} via Meta Cloud API.`
-          : `Lien WhatsApp prêt pour ${cleanedPhone} (API Meta non encore configurée).`,
+          : `WhatsApp ouvert pour ${cleanedPhone} via wa.me (en attendant vos clés Meta).`,
         'success'
       );
     } finally {
       setSendingWhatsAppTest(false);
     }
+  };
+
+  const handleSendTestCall = () => {
+    const cleanedPhone = testPhone.trim();
+    const telUri = buildTelUri(cleanedPhone);
+    if (!telUri) {
+      showToast('Veuillez saisir un numéro de téléphone valide pour lancer un appel.', 'error');
+      return;
+    }
+    triggerExternalActionLink(telUri, false);
+    const targetName = selectedTestPatientName || 'Patient Test';
+    const nowTime = new Date().toLocaleTimeString('fr-FR', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    setTestResult({
+      channel: 'Appel',
+      phone: cleanedPhone,
+      patientName: targetName,
+      message: `Appel téléphonique direct initié vers ${cleanedPhone}.`,
+      sentAt: nowTime,
+      segments: 1,
+      mode: 'tel_natif',
+      delivered: true,
+      telUri,
+      detail: 'Numérotation lancée via le gestionnaire téléphonique natif de votre appareil.',
+    });
+    logActivity({
+      category: 'administration',
+      title: `Test d'appel lancé (${targetName})`,
+      detail: `Numéro composé : ${cleanedPhone}`,
+      section: 'settings',
+    });
+    showToast(`Appel initié vers ${cleanedPhone}.`, 'info');
   };
 
   const handleVerifyGateways = async () => {
@@ -2994,6 +3238,7 @@ export const SettingsView: React.FC = () => {
             }
           : prev
       );
+      void refreshGatewayCapabilities();
       if (report.twilio.reachable && report.metaWhatsApp.reachable) {
         showToast('Twilio SMS et Meta WhatsApp Cloud API vérifiés avec succès.', 'success');
       } else if (report.twilio.reachable || report.metaWhatsApp.reachable) {
@@ -3022,6 +3267,163 @@ export const SettingsView: React.FC = () => {
     }
   };
 
+  const buildClinicSettingsPayload = () => {
+    const chairs = form.chairsText
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 10);
+
+    return {
+      clinicName: form.clinicName.trim().slice(0, 150) || 'Cabinet Dentaire Dr. Sara Bchi',
+      subtitle: form.subtitle.trim().slice(0, 150),
+      address: form.address.trim().slice(0, 250),
+      phone: form.phone.trim().slice(0, 40),
+      email: form.email.trim().slice(0, 150),
+      ice: form.ice.trim().slice(0, 40),
+      ifNumber: form.ifNumber.trim().slice(0, 40),
+      patente: form.patente.trim().slice(0, 40),
+      inpe: form.inpe.trim().slice(0, 40),
+      currency: 'MAD',
+      chairs: chairs.length > 0 ? chairs : ['Fauteuil 1'],
+      workingHours: {
+        start: form.start || '09:00',
+        end: form.end || '18:00',
+        lunchStart: form.lunchStart || '13:00',
+        lunchEnd: form.lunchEnd || '15:00',
+        saturdayStart: form.saturdayStart || '09:00',
+        saturdayEnd: form.saturdayEnd || '13:00',
+      },
+      smsReminders: {
+        enabled: form.smsEnabled,
+        hoursBefore: Math.max(1, Math.min(72, Number(form.smsHoursBefore) || 24)),
+        template:
+          form.smsTemplate.trim().slice(0, 260) || DEFAULT_SMS_REMINDER_SETTINGS.template,
+        whatsappTemplateMode: form.whatsappTemplateMode,
+        whatsappTemplateName: form.whatsappTemplateName.trim().slice(0, 120),
+        whatsappTemplateLang: form.whatsappTemplateLang.trim().slice(0, 20) || 'fr',
+        whatsappTemplateNoParams: Boolean(form.whatsappTemplateNoParams),
+        whatsappPhoneNumberId: phoneIdLooksLikePhoneNumber
+          ? ''
+          : form.whatsappPhoneNumberId.trim().slice(0, 40),
+        whatsappGraphVersion: form.whatsappGraphVersion.trim().slice(0, 16) || 'v25.0',
+      },
+      ...(!clinicSettings
+        ? {
+            invoiceCounter: 0,
+            quoteCounter: 0,
+            receiptCounter: 0,
+            betaZeroInitialized: true,
+          }
+        : {}),
+    };
+  };
+
+  const syncWhatsAppServerConfig = async (verifyAfterSave = false): Promise<boolean> => {
+    if (phoneIdLooksLikePhoneNumber) {
+      showToast(
+        "Le Phone Number ID Meta doit être l'identifiant numérique (~15 chiffres), pas votre numéro +212...",
+        'error'
+      );
+      return false;
+    }
+
+    setSavingWhatsAppConfig(true);
+    try {
+      const saveRes = await saveWhatsAppServerConfig({
+        accessToken: metaTokenInput.trim() || undefined,
+        phoneNumberId: form.whatsappPhoneNumberId.trim(),
+        graphVersion: form.whatsappGraphVersion.trim() || 'v25.0',
+        templateMode: form.whatsappTemplateMode,
+        templateName: form.whatsappTemplateName.trim(),
+        templateLang: form.whatsappTemplateLang.trim() || 'fr',
+        templateNoParams: Boolean(form.whatsappTemplateNoParams),
+      });
+
+      if (!saveRes.ok) {
+        showToast(saveRes.error || 'Impossible de mettre à jour la configuration WhatsApp.', 'error');
+        return false;
+      }
+
+      if (metaTokenInput.trim()) {
+        setMetaTokenInput('');
+        setShowMetaToken(false);
+      }
+
+      if (saveRes.status) {
+        setSystemHealth((prev) =>
+          prev
+            ? {
+                ...prev,
+                whatsappGateway: saveRes.status,
+              }
+            : prev
+        );
+      }
+
+      await refreshGatewayCapabilities();
+
+      if (verifyAfterSave) {
+        await saveRecord('settings', 'clinic', buildClinicSettingsPayload(), !clinicSettings);
+        const report = await verifyMessagingGateways();
+        if (report) {
+          setGatewayVerifyReport(report);
+          setSystemHealth((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  smsGateway: report.smsGateway,
+                  whatsappGateway: report.whatsappGateway,
+                }
+              : prev
+          );
+          if (report.metaWhatsApp.reachable) {
+            showToast(
+              `Meta WhatsApp vérifié : ${report.metaWhatsApp.verifiedName} (${report.metaWhatsApp.displayPhoneNumber || 'actif'}).`,
+              'success'
+            );
+          } else {
+            showToast(
+              report.metaWhatsApp.error ||
+                'Configuration enregistrée. Renseignez un jeton et un Phone Number ID valides pour activer Meta.',
+              'info'
+            );
+          }
+        }
+      }
+      return true;
+    } finally {
+      setSavingWhatsAppConfig(false);
+    }
+  };
+
+  const handleClearRuntimeWhatsAppConfig = async () => {
+    if (clearingWhatsAppConfig) return;
+    setClearingWhatsAppConfig(true);
+    try {
+      const res = await clearWhatsAppServerConfig();
+      if (!res.ok) {
+        showToast(res.error || 'Impossible de réinitialiser le jeton temporaire.', 'error');
+        return;
+      }
+      setMetaTokenInput('');
+      if (res.status) {
+        setSystemHealth((prev) =>
+          prev
+            ? {
+                ...prev,
+                whatsappGateway: res.status,
+              }
+            : prev
+        );
+      }
+      await refreshGatewayCapabilities();
+      showToast('Jeton temporaire serveur effacé.', 'info');
+    } finally {
+      setClearingWhatsAppConfig(false);
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingSettings) return;
@@ -3030,56 +3432,25 @@ export const SettingsView: React.FC = () => {
       showToast('Veuillez renseigner le nom du cabinet.', 'error');
       return;
     }
-    const chairs = form.chairsText
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .slice(0, 10);
+    if (activeTab === 'messagerie' && phoneIdLooksLikePhoneNumber) {
+      showToast(
+        "Le Phone Number ID Meta doit être l'identifiant numérique (~15 chiffres) et non un numéro de téléphone.",
+        'error'
+      );
+      return;
+    }
+
     setSavingSettings(true);
     try {
-      await saveRecord(
-        'settings',
-        'clinic',
-        {
-          clinicName: form.clinicName.trim().slice(0, 150),
-          subtitle: form.subtitle.trim().slice(0, 150),
-          address: form.address.trim().slice(0, 250),
-          phone: form.phone.trim().slice(0, 40),
-          email: form.email.trim().slice(0, 150),
-          ice: form.ice.trim().slice(0, 40),
-          ifNumber: form.ifNumber.trim().slice(0, 40),
-          patente: form.patente.trim().slice(0, 40),
-          inpe: form.inpe.trim().slice(0, 40),
-          currency: 'MAD',
-          chairs: chairs.length > 0 ? chairs : ['Fauteuil 1'],
-          workingHours: {
-            start: form.start || '09:00',
-            end: form.end || '18:00',
-            lunchStart: form.lunchStart || '13:00',
-            lunchEnd: form.lunchEnd || '15:00',
-            saturdayStart: form.saturdayStart || '09:00',
-            saturdayEnd: form.saturdayEnd || '13:00',
-          },
-          smsReminders: {
-            enabled: form.smsEnabled,
-            hoursBefore: Math.max(1, Math.min(72, Number(form.smsHoursBefore) || 24)),
-            template:
-              form.smsTemplate.trim().slice(0, 260) || DEFAULT_SMS_REMINDER_SETTINGS.template,
-          },
-          ...(!clinicSettings
-            ? {
-                invoiceCounter: 0,
-                quoteCounter: 0,
-                receiptCounter: 0,
-                betaZeroInitialized: true,
-              }
-            : {}),
-        },
-        !clinicSettings
-      );
+      await saveRecord('settings', 'clinic', buildClinicSettingsPayload(), !clinicSettings);
+
+      if (activeTab === 'messagerie' || metaTokenInput.trim() || form.whatsappPhoneNumberId.trim()) {
+        await syncWhatsAppServerConfig(false);
+      }
+
       showToast(
-        activeTab === 'sms'
-          ? 'Paramètres SMS enregistrés.'
+        activeTab === 'messagerie'
+          ? 'Paramètres de messagerie WhatsApp & SMS enregistrés.'
           : 'Paramètres du cabinet enregistrés.',
         'success'
       );
@@ -3094,19 +3465,26 @@ export const SettingsView: React.FC = () => {
     return <AccessDeniedView sectionLabel="Paramètres du Cabinet" />;
   }
 
+  const publicOrigin =
+    typeof window !== 'undefined'
+      ? window.location.origin.includes('://ais-dev-')
+        ? window.location.origin.replace('://ais-dev-', '://ais-pre-')
+        : window.location.origin
+      : '';
+
   return (
     <div className="max-w-3xl space-y-4">
       <div
         role="tablist"
         aria-label="Sections des paramètres"
-        className="inline-flex rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-900 p-1 gap-1"
+        className="flex sm:inline-flex overflow-x-auto scrollbar-none max-w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-900 p-1 gap-1"
       >
         <button
           type="button"
           role="tab"
           aria-selected={activeTab === 'general'}
           onClick={() => setActiveTab('general')}
-          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 min-h-[40px] text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
             activeTab === 'general'
               ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
               : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -3118,24 +3496,686 @@ export const SettingsView: React.FC = () => {
         <button
           type="button"
           role="tab"
-          aria-selected={activeTab === 'sms'}
-          onClick={() => setActiveTab('sms')}
-          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
-            activeTab === 'sms'
+          aria-selected={activeTab === 'messagerie'}
+          onClick={() => setActiveTab('messagerie')}
+          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 min-h-[40px] text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            activeTab === 'messagerie'
               ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
               : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
           }`}
         >
           <MessageSquare className="h-3.5 w-3.5 shrink-0" />
-          <span>SMS &amp; WhatsApp</span>
+          <span>Messagerie</span>
           {dueSmsAppointments.length > 0 && (
             <span className="font-mono tabular-nums text-[11px] text-[#1598C7] dark:text-sky-400">
               ({dueSmsAppointments.length})
             </span>
           )}
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'diagnostics'}
+          onClick={() => {
+            setActiveTab('diagnostics');
+            void runFullDiagnostics(true);
+          }}
+          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 min-h-[40px] text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            activeTab === 'diagnostics'
+              ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+          }`}
+        >
+          <Wifi className="h-3.5 w-3.5 shrink-0" />
+          <span>Diagnostic Réseau</span>
+        </button>
       </div>
 
+      {activeTab === 'diagnostics' ? (
+        <div className="space-y-4 text-xs">
+          {/* 1. Connectivité API Backend, Firestore, Déploiement & Mobile */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-start gap-2.5">
+                <Server className="h-4 w-4 text-[#1598C7] dark:text-sky-400 mt-0.5 shrink-0" />
+                <div>
+                  <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                    Connectivité API Backend &amp; Environnement Mobile
+                  </h2>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    État en temps réel du serveur Express, de Firestore, de l'URL publique des webhooks et du rendu iOS/Android
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={checkingDiagnostics}
+                onClick={() => void runFullDiagnostics(false)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#163B63] dark:bg-sky-600 px-3.5 py-2 min-h-[40px] text-xs font-medium text-white hover:bg-[#0F2C4C] dark:hover:bg-sky-500 disabled:opacity-60 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${checkingDiagnostics ? 'animate-spin' : ''}`} />
+                <span>{checkingDiagnostics ? 'Analyse...' : 'Tester la connectivité'}</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3 space-y-1">
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                  <Server className="h-3.5 w-3.5 shrink-0" />
+                  <span>API Backend Express</span>
+                </p>
+                <p
+                  className={`font-semibold tabular-nums ${
+                    systemHealth?.ok
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-red-700 dark:text-red-400'
+                  }`}
+                >
+                  {systemHealth?.ok
+                    ? `Connectée (${backendLatencyMs ?? '—'} ms)`
+                    : backendError || 'Hors ligne'}
+                </p>
+                <p className="text-[10px] text-slate-500 dark:text-slate-400 font-mono truncate">
+                  Mode : {systemHealth?.mode || 'inconnu'} · Port API actif
+                </p>
+              </div>
+
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3 space-y-1">
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                  <span>Firestore Cloud</span>
+                </p>
+                <p
+                  className={`font-semibold tabular-nums ${
+                    firestoreCheck?.ok
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-amber-700 dark:text-amber-400'
+                  }`}
+                >
+                  {firestoreCheck
+                    ? firestoreCheck.ok
+                      ? `Synchronisée (${firestoreCheck.latencyMs} ms)`
+                      : 'Erreur réseau'
+                    : 'Vérification...'}
+                </p>
+                <p className="text-[10px] text-slate-500 dark:text-slate-400 font-mono truncate">
+                  {systemHealth?.firebase.projectId || firebaseConfig.projectId}
+                </p>
+              </div>
+
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3 space-y-1">
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                  <Globe className="h-3.5 w-3.5 shrink-0" />
+                  <span>Accès Public Webhooks</span>
+                </p>
+                <p
+                  className={`font-semibold tabular-nums ${
+                    deploymentStatus?.isSharedLive
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-amber-700 dark:text-amber-400'
+                  }`}
+                >
+                  {deploymentStatus?.isSharedLive
+                    ? `Publiée (HTTP ${deploymentStatus.sharedHttpStatus ?? 200})`
+                    : deploymentStatus?.redirectedToAuth
+                    ? `Protégée Auth (HTTP ${deploymentStatus.sharedHttpStatus ?? 302})`
+                    : 'Aperçu privé ais-dev'}
+                </p>
+                <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                  {deploymentStatus?.isSharedLive
+                    ? 'Accessible pour Meta & Twilio'
+                    : deploymentStatus?.redirectedToAuth
+                    ? 'Accès Google requis (Meta bloqué)'
+                    : 'Publiez via Share pour Meta Cloud'}
+                </p>
+              </div>
+
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3 space-y-1">
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                  <Smartphone className="h-3.5 w-3.5 shrink-0" />
+                  <span>Rendu Mobile &amp; Safe-Area</span>
+                </p>
+                <p className="font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                  {mobileDiagnostics.isNativeCapacitor
+                    ? `Capacitor ${mobileDiagnostics.platform.toUpperCase()}`
+                    : mobileDiagnostics.isStandalonePwa
+                    ? 'PWA Standalone'
+                    : 'Navigateur Web'}
+                  {' · '}
+                  {mobileDiagnostics.viewportWidth}×{mobileDiagnostics.viewportHeight}
+                </p>
+                <p className="text-[10px] text-slate-500 dark:text-slate-400 font-mono truncate">
+                  Safe-Area H:{mobileDiagnostics.safeAreaInsets.top} B:{mobileDiagnostics.safeAreaInsets.bottom} · DPR {mobileDiagnostics.devicePixelRatio}
+                </p>
+              </div>
+            </div>
+
+            {publicOrigin && (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/40 p-3 space-y-2 text-[11px]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <span className="font-medium text-slate-700 dark:text-slate-300">
+                      Webhook public Meta WhatsApp :{' '}
+                    </span>
+                    <code className="font-mono text-[10px] text-slate-800 dark:text-slate-200 break-all">
+                      {publicOrigin}/api/whatsapp/webhook
+                    </code>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(`${publicOrigin}/api/whatsapp/webhook`).then(() => {
+                        showToast('URL Webhook Meta copiée.', 'success');
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[10px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 shrink-0"
+                  >
+                    <Copy className="h-3 w-3" />
+                    <span>Copier</span>
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <span className="font-medium text-slate-700 dark:text-slate-300">
+                      Webhook public SMS / Twilio :{' '}
+                    </span>
+                    <code className="font-mono text-[10px] text-slate-800 dark:text-slate-200 break-all">
+                      {publicOrigin}/api/sms/webhook
+                    </code>
+                    <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                      {' '}· (ou <code className="font-mono">/api/twilio/webhook</code>)
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(`${publicOrigin}/api/sms/webhook`).then(() => {
+                        showToast('URL Webhook SMS/Twilio copiée.', 'success');
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[10px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 shrink-0"
+                  >
+                    <Copy className="h-3 w-3" />
+                    <span>Copier</span>
+                  </button>
+                </div>
+                <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                  Note : http://127.0.0.1:3000 est uniquement interne au serveur Cloud. Depuis votre navigateur ou Meta/Twilio, utilisez toujours l'URL HTTPS Cloud ci-dessus.
+                </p>
+              </div>
+            )}
+          </div>
+
+          {/* 2. Testeur manuel de l'URL Webhook Twilio / WhatsApp */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Testeur manuel Webhook Twilio &amp; Meta WhatsApp
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  Simulez la vérification Meta (?hub.mode=subscribe) ou une requête POST entrante pour confirmer la réception côté serveur
+                </p>
+              </div>
+              <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                Verify Token :{' '}
+                {webhookDiagnostics?.verifyTokenConfigured ? 'Configuré (Secret)' : 'Non défini'}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setWebhookChannel('whatsapp');
+                  setWebhookTargetUrl('/api/whatsapp/webhook');
+                  setWebhookTestMode('get_challenge');
+                }}
+                className={`rounded-lg border px-3 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  webhookTargetUrl === '/api/whatsapp/webhook'
+                    ? 'border-sky-500 bg-sky-50 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300'
+                    : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
+                }`}
+              >
+                Route Meta (/api/whatsapp/webhook)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setWebhookChannel('sms');
+                  setWebhookTargetUrl('/api/sms/webhook');
+                  setWebhookTestMode('post_sample');
+                }}
+                className={`rounded-lg border px-3 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  webhookTargetUrl === '/api/sms/webhook'
+                    ? 'border-sky-500 bg-sky-50 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300'
+                    : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
+                }`}
+              >
+                Route SMS (/api/sms/webhook)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setWebhookChannel('twilio');
+                  setWebhookTargetUrl('/api/twilio/webhook');
+                  setWebhookTestMode('post_sample');
+                }}
+                className={`rounded-lg border px-3 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  webhookTargetUrl === '/api/twilio/webhook'
+                    ? 'border-sky-500 bg-sky-50 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300'
+                    : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
+                }`}
+              >
+                Route Twilio (/api/twilio/webhook)
+              </button>
+              {publicOrigin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWebhookChannel('whatsapp');
+                    setWebhookTargetUrl(`${publicOrigin}/api/whatsapp/webhook`);
+                    setWebhookTestMode('get_challenge');
+                  }}
+                  className={`rounded-lg border px-3 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                    webhookTargetUrl === `${publicOrigin}/api/whatsapp/webhook`
+                      ? 'border-sky-500 bg-sky-50 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300'
+                      : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  URL Publique Meta (ais-pre)
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+              <div className="sm:col-span-6">
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  URL du Webhook à tester
+                </label>
+                <input
+                  type="text"
+                  value={webhookTargetUrl}
+                  onChange={(e) => setWebhookTargetUrl(e.target.value)}
+                  placeholder="/api/whatsapp/webhook ou https://..."
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              <div className="sm:col-span-3">
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Canal &amp; Méthode
+                </label>
+                <select
+                  value={`${webhookChannel}:${webhookTestMode}`}
+                  onChange={(e) => {
+                    const [ch, md] = e.target.value.split(':') as [
+                      'whatsapp' | 'sms' | 'twilio',
+                      'get_challenge' | 'post_sample',
+                    ];
+                    setWebhookChannel(ch);
+                    setWebhookTestMode(md);
+                  }}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100"
+                >
+                  <option value="whatsapp:get_challenge">Meta GET (Challenge)</option>
+                  <option value="whatsapp:post_sample">Meta POST (JSON)</option>
+                  <option value="sms:post_sample">SMS POST (Form)</option>
+                  <option value="sms:get_challenge">SMS GET (Ping)</option>
+                  <option value="twilio:post_sample">Twilio POST (Form)</option>
+                  <option value="twilio:get_challenge">Twilio GET (Ping)</option>
+                </select>
+              </div>
+
+              <div className="sm:col-span-3">
+                <button
+                  type="button"
+                  disabled={testingWebhook}
+                  onClick={() => void handleManualWebhookTest()}
+                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3.5 py-2 min-h-[40px] text-xs font-medium text-white disabled:opacity-60 whitespace-nowrap"
+                >
+                  <Send className="h-3.5 w-3.5 shrink-0" />
+                  <span>{testingWebhook ? 'Test en cours...' : 'Tester le webhook'}</span>
+                </button>
+              </div>
+            </div>
+
+            {webhookChannel === 'whatsapp' && webhookTestMode === 'get_challenge' && (
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Jeton hub.verify_token personnalisé (optionnel)
+                </label>
+                <input
+                  type="text"
+                  value={webhookVerifyTokenInput}
+                  onChange={(e) => setWebhookVerifyTokenInput(e.target.value)}
+                  placeholder="Laissez vide pour tester automatiquement avec WHATSAPP_WEBHOOK_VERIFY_TOKEN du serveur"
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100"
+                />
+              </div>
+            )}
+
+            {webhookTestResult && (
+              <div
+                className={`rounded-lg border p-3.5 space-y-2 ${
+                  webhookTestResult.ok
+                    ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30'
+                    : webhookTestResult.redirectedToAuth
+                    ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30'
+                    : 'border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span
+                    className={`font-semibold ${
+                      webhookTestResult.ok
+                        ? 'text-emerald-800 dark:text-emerald-300'
+                        : webhookTestResult.redirectedToAuth
+                        ? 'text-amber-800 dark:text-amber-300'
+                        : 'text-red-800 dark:text-red-300'
+                    }`}
+                  >
+                    {webhookTestResult.ok
+                      ? `Succès : Webhook accessible (${webhookTestResult.method} HTTP ${webhookTestResult.status})`
+                      : webhookTestResult.redirectedToAuth
+                      ? `Redirection Google Auth détectée (HTTP ${webhookTestResult.status})`
+                      : `Échec du test (${webhookTestResult.method} HTTP ${webhookTestResult.status || 'Réseau'})`}
+                  </span>
+                  <span className="font-mono tabular-nums text-[11px] text-slate-600 dark:text-slate-300">
+                    {webhookTestResult.latencyMs} ms
+                    {webhookTestResult.corsAllowOrigin
+                      ? ` · CORS: ${webhookTestResult.corsAllowOrigin}`
+                      : ''}
+                    {webhookTestResult.isInternalDirect ? ' · Route Express directe' : ''}
+                  </span>
+                </div>
+
+                <p className="font-mono text-[10px] text-slate-600 dark:text-slate-300 break-all">
+                  Cible testée : {webhookTestResult.testedUrl}
+                </p>
+
+                {webhookTestResult.redirectedToAuth && (
+                  <p className="text-[11px] text-amber-800 dark:text-amber-200 leading-relaxed">
+                    L'environnement d'aperçu privé (ais-dev-...) demande une session Google côté proxy externe. Cliquez sur Share/Publish dans AI Studio pour activer l'URL publique (ais-pre-...) ou testez directement « Route Backend Meta » ci-dessus pour valider votre serveur Express.
+                  </p>
+                )}
+
+                {webhookTestResult.error && (
+                  <p className="text-[11px] text-red-700 dark:text-red-300">
+                    {webhookTestResult.error}
+                  </p>
+                )}
+
+                {webhookTestResult.responsePreview && (
+                  <pre className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2 font-mono text-[10px] text-slate-800 dark:text-slate-200 overflow-x-auto whitespace-pre-wrap break-all">
+                    {webhookTestResult.responsePreview}
+                  </pre>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* 3. Journal en direct des requêtes reçues par /api/whatsapp/webhook et /api/twilio/webhook */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Journal temps réel des requêtes Webhook (En-têtes &amp; Payloads)
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  Capture en direct les en-têtes HTTP, signatures HMAC (Meta/Twilio), paramètres Query, IP source et charges utiles brutes sur /api/whatsapp/webhook et /api/sms/webhook
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setLiveWebhookPolling((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 min-h-[36px] text-[11px] font-medium transition-colors whitespace-nowrap ${
+                    liveWebhookPolling
+                      ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
+                      : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      liveWebhookPolling ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
+                    }`}
+                  />
+                  <span>{liveWebhookPolling ? 'Temps réel actif' : 'Temps réel en pause'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={refreshingWebhookLog}
+                  onClick={() => void handleRefreshWebhookLog()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1.5 min-h-[36px] text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-60 whitespace-nowrap"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${refreshingWebhookLog ? 'animate-spin' : ''}`} />
+                  <span>Actualiser</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={clearingWebhookLog || !webhookDiagnostics?.recentEvents?.length}
+                  onClick={() => void handleClearWebhookLogs()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1.5 min-h-[36px] text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-red-50 hover:text-red-700 hover:border-red-200 dark:hover:bg-red-950/30 dark:hover:text-red-300 disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Vider</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { key: 'all', label: 'Tous les canaux' },
+                    { key: 'whatsapp', label: 'Meta WhatsApp' },
+                    { key: 'sms', label: 'SMS' },
+                    { key: 'twilio', label: 'Twilio' },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => {
+                      setWebhookLogFilter(item.key);
+                      void handleRefreshWebhookLog(item.key);
+                    }}
+                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                      webhookLogFilter === item.key
+                        ? 'border-sky-500 bg-sky-50 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300'
+                        : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+              {webhookDiagnostics?.signatureSecretsConfigured && (
+                <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                  HMAC Meta :{' '}
+                  {webhookDiagnostics.signatureSecretsConfigured.metaAppSecret
+                    ? 'Actif'
+                    : 'Non défini'}{' '}
+                  · Twilio Auth :{' '}
+                  {webhookDiagnostics.signatureSecretsConfigured.twilioAuthToken
+                    ? 'Actif'
+                    : 'Non défini'}
+                </span>
+              )}
+            </div>
+
+            {webhookDiagnostics?.recentEvents && webhookDiagnostics.recentEvents.length > 0 ? (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {webhookDiagnostics.recentEvents.map((ev) => (
+                  <div key={ev.id} className="py-3 space-y-2">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <p className="font-medium text-slate-900 dark:text-slate-100">
+                          <span className="uppercase font-mono text-[11px] text-sky-700 dark:text-sky-400">
+                            {ev.channel}
+                          </span>
+                          {' · '}
+                          <span className="font-mono text-[11px]">{ev.method}</span>{' '}
+                          <code className="font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                            {ev.path}
+                          </code>
+                          {' · '}
+                          <span
+                            className={`font-mono text-[11px] font-semibold ${
+                              ev.statusCode >= 200 && ev.statusCode < 300
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-red-700 dark:text-red-400'
+                            }`}
+                          >
+                            HTTP {ev.statusCode}
+                          </span>
+                          {typeof ev.durationMs === 'number' && (
+                            <span className="font-mono tabular-nums text-[10px] text-slate-400 dark:text-slate-500">
+                              {' '}· {ev.durationMs} ms
+                            </span>
+                          )}
+                          {typeof ev.payloadBytes === 'number' && (
+                            <span className="font-mono tabular-nums text-[10px] text-slate-400 dark:text-slate-500">
+                              {' '}· {ev.payloadBytes} o
+                            </span>
+                          )}
+                        </p>
+                        <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                          {ev.summary}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                          {ev.remoteIp && <span>IP : {ev.remoteIp}</span>}
+                          {ev.signature && ev.signature.headerName !== 'none' && (
+                            <span
+                              className={
+                                ev.signature.status === 'valid'
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : ev.signature.status === 'invalid'
+                                  ? 'text-red-700 dark:text-red-400 font-semibold'
+                                  : 'text-slate-500 dark:text-slate-400'
+                              }
+                            >
+                              {ev.signature.headerName} :{' '}
+                              {ev.signature.status === 'valid'
+                                ? 'Signature valide'
+                                : ev.signature.status === 'invalid'
+                                ? 'Signature invalide'
+                                : ev.signature.present
+                                ? 'Présente (secret absent)'
+                                : 'Absente'}
+                            </span>
+                          )}
+                          {ev.extractedMeta?.wamid && (
+                            <span>wamid : {ev.extractedMeta.wamid}</span>
+                          )}
+                          {ev.extractedMeta?.messageSid && (
+                            <span>SID : {ev.extractedMeta.messageSid}</span>
+                          )}
+                          {ev.extractedMeta?.status && (
+                            <span>Statut : {ev.extractedMeta.status}</span>
+                          )}
+                          {ev.extractedMeta?.errorCode && (
+                            <span className="text-red-600 dark:text-red-400">
+                              Code err. : {ev.extractedMeta.errorCode}
+                            </span>
+                          )}
+                        </div>
+                        {ev.diagnosticHint && (
+                          <p className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                            Diagnostic : {ev.diagnosticHint}
+                          </p>
+                        )}
+                      </div>
+                      <div className="text-right shrink-0 space-y-1">
+                        <p className="font-mono tabular-nums text-[10px] text-slate-500 dark:text-slate-400">
+                          {new Date(ev.receivedAt).toLocaleTimeString('fr-FR', {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            second: '2-digit',
+                          })}
+                        </p>
+                        <p className="font-mono text-[10px] text-slate-400 dark:text-slate-500">
+                          {ev.eventType}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard
+                              ?.writeText(JSON.stringify(ev, null, 2))
+                              .then(() => {
+                                showToast('Trace webhook JSON copiée.', 'success');
+                              });
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
+                        >
+                          <Copy className="h-2.5 w-2.5" />
+                          <span>Copier JSON</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {(ev.headers ||
+                      ev.bodyPreview ||
+                      ev.rawBodyPreview ||
+                      (ev.query && Object.keys(ev.query).length > 0)) && (
+                      <details className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 px-3 py-2">
+                        <summary className="cursor-pointer select-none text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                          Inspecter les en-têtes HTTP et la charge utile capturée
+                        </summary>
+                        <div className="mt-2 space-y-2">
+                          {ev.query && Object.keys(ev.query).length > 0 && (
+                            <div>
+                              <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mb-1">
+                                Paramètres Query
+                              </p>
+                              <pre className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2 font-mono text-[10px] text-slate-800 dark:text-slate-200 overflow-x-auto whitespace-pre-wrap break-all">
+                                {JSON.stringify(ev.query, null, 2)}
+                              </pre>
+                            </div>
+                          )}
+                          {ev.headers && Object.keys(ev.headers).length > 0 && (
+                            <div>
+                              <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mb-1">
+                                En-têtes entrants
+                              </p>
+                              <pre className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2 font-mono text-[10px] text-slate-800 dark:text-slate-200 overflow-x-auto whitespace-pre-wrap break-all">
+                                {JSON.stringify(ev.headers, null, 2)}
+                              </pre>
+                            </div>
+                          )}
+                          <div>
+                            <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mb-1">
+                              Corps structuré ({ev.contentType || 'aucun Content-Type'})
+                            </p>
+                            <pre className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2 font-mono text-[10px] text-slate-800 dark:text-slate-200 overflow-x-auto whitespace-pre-wrap break-all">
+                              {ev.bodyPreview || '(corps vide)'}
+                            </pre>
+                          </div>
+                          {ev.rawBodyPreview && ev.rawBodyPreview !== ev.bodyPreview && (
+                            <div>
+                              <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mb-1">
+                                Charge utile brute reçue ({ev.payloadBytes ?? 0} octets)
+                              </p>
+                              <pre className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2 font-mono text-[10px] text-slate-800 dark:text-slate-200 overflow-x-auto whitespace-pre-wrap break-all">
+                                {ev.rawBodyPreview}
+                              </pre>
+                            </div>
+                          )}
+                        </div>
+                      </details>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="py-4 text-center text-[11px] text-slate-500 dark:text-slate-400">
+                Aucune requête webhook capturée pour ce filtre. Cliquez sur « Tester le webhook » ci-dessus ou attendez un appel Meta/Twilio en temps réel.
+              </p>
+            )}
+          </div>
+        </div>
+      ) : (
       <form
         onSubmit={handleSave}
         className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 space-y-5 text-xs"
@@ -3308,136 +4348,482 @@ export const SettingsView: React.FC = () => {
             </div>
           </div>
         ) : (
-          <div className="space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
-              <div className="flex items-start gap-2.5">
-                <MessageSquare className="h-4 w-4 text-[#1598C7] dark:text-sky-400 mt-0.5 shrink-0" />
-                <div>
-                  <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                    Configuration des rappels SMS
-                  </h2>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                    Personnalisez le modèle de rappel automatique et testez l'envoi avant activation
+          <div className="space-y-6">
+            {/* 1. Configuration API Meta / WhatsApp Business */}
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 p-4 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-slate-200/70 dark:border-slate-800">
+                <div className="flex items-start gap-2.5">
+                  <MessageCircle className="h-4 w-4 text-emerald-600 dark:text-emerald-400 mt-0.5 shrink-0" />
+                  <div>
+                    <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                      Messagerie WhatsApp Business &amp; Jeton Meta
+                    </h2>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                      Centralisez votre jeton Meta Graph API, l&apos;identifiant Phone Number ID et le modèle officiel. Le jeton saisi est transmis au serveur et n&apos;est jamais stocké dans le navigateur ni dans la base patient.
+                    </p>
+                  </div>
+                </div>
+
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold shrink-0 ${
+                    systemHealth?.whatsappGateway?.configured && !phoneIdLooksLikePhoneNumber
+                      ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                      : 'border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300'
+                  }`}
+                >
+                  {systemHealth?.whatsappGateway?.configured && !phoneIdLooksLikePhoneNumber
+                    ? 'API Meta active'
+                    : 'Configuration à finaliser'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-start">
+                <div className="sm:col-span-5 space-y-1">
+                  <label className="block font-medium text-slate-700 dark:text-slate-300">
+                    Phone Number ID Meta
+                  </label>
+                  <input
+                    type="text"
+                    value={form.whatsappPhoneNumberId}
+                    onChange={(e) =>
+                      setForm({ ...form, whatsappPhoneNumberId: e.target.value })
+                    }
+                    placeholder="ex. 582910384726195 (15 chiffres)"
+                    className={`w-full rounded-lg border bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono text-xs ${
+                      phoneIdLooksLikePhoneNumber
+                        ? 'border-red-400 dark:border-red-600 focus:border-red-500'
+                        : 'border-slate-200 dark:border-slate-700'
+                    }`}
+                  />
+                  <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                    Identifiant numérique technique (~15 chiffres sans « + ») affiché dans Meta Developers → API Setup, différent du numéro +212...
                   </p>
                 </div>
-              </div>
 
-              <label className="inline-flex items-center gap-2 cursor-pointer select-none rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1.5">
-                <input
-                  type="checkbox"
-                  checked={form.smsEnabled}
-                  onChange={(e) => setForm({ ...form, smsEnabled: e.target.checked })}
-                  className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
-                />
-                <span className="font-medium text-slate-700 dark:text-slate-200">
-                  {form.smsEnabled ? 'Rappels activés' : 'Rappels désactivés'}
-                </span>
-              </label>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-start">
-              <div>
-                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Délai avant rendez-vous (heures)
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={72}
-                  value={form.smsHoursBefore}
-                  onChange={(e) =>
-                    setForm({
-                      ...form,
-                      smsHoursBefore: Math.max(1, Math.min(72, Number(e.target.value) || 24)),
-                    })
-                  }
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono tabular-nums"
-                />
-                <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                  Recommandé : 24h avant l'heure du rendez-vous. Chaque envoi est archivé dans la fiche patient.
-                </p>
-              </div>
-
-              <div className="sm:col-span-2 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="block font-medium text-slate-700 dark:text-slate-300">
-                    Modèle du message de rappel
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setForm({ ...form, smsTemplate: DEFAULT_SMS_REMINDER_SETTINGS.template })
-                    }
-                    className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-700 dark:text-sky-400 hover:underline whitespace-nowrap"
-                  >
-                    <RotateCcw className="h-3 w-3" />
-                    <span>Réinitialiser le modèle</span>
-                  </button>
-                </div>
-
-                <textarea
-                  rows={3}
-                  maxLength={250}
-                  value={form.smsTemplate}
-                  onChange={(e) => setForm({ ...form, smsTemplate: e.target.value })}
-                  placeholder={DEFAULT_SMS_REMINDER_SETTINGS.template}
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-xs leading-relaxed"
-                />
-
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                    <span>Variables :</span>
-                    {['{patient}', '{date}', '{heure}', '{acte}', '{praticien}', '{cabinet}', '{tel}'].map(
-                      (token) => (
-                        <button
-                          key={token}
-                          type="button"
-                          onClick={() =>
-                            setForm((prev) => ({
-                              ...prev,
-                              smsTemplate: `${prev.smsTemplate}${prev.smsTemplate.endsWith(' ') || prev.smsTemplate.length === 0 ? '' : ' '}${token}`.slice(
-                                0,
-                                250
-                              ),
-                            }))
-                          }
-                          className="rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
-                        >
-                          {token}
-                        </button>
-                      )
+                <div className="sm:col-span-5 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block font-medium text-slate-700 dark:text-slate-300">
+                      Jeton d&apos;accès Meta (Access Token)
+                    </label>
+                    {systemHealth?.whatsappGateway?.maskedToken && (
+                      <span className="font-mono text-[10px] text-emerald-700 dark:text-emerald-400">
+                        Actif : {systemHealth.whatsappGateway.maskedToken}
+                      </span>
                     )}
                   </div>
-                  <span className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                    {smsPreview.length} car. · {smsSegmentCount} SMS
-                  </span>
+                  <div className="relative">
+                    <input
+                      type={showMetaToken ? 'text' : 'password'}
+                      autoComplete="off"
+                      value={metaTokenInput}
+                      onChange={(e) => setMetaTokenInput(e.target.value)}
+                      placeholder={
+                        systemHealth?.whatsappGateway?.maskedToken
+                          ? 'Laisser vide pour conserver le jeton actif'
+                          : 'Collez votre jeton Meta (EAGl...)'
+                      }
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 pl-3 pr-9 py-2 font-mono text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowMetaToken((v) => !v)}
+                      title={showMetaToken ? 'Masquer le jeton' : 'Afficher la saisie'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                    >
+                      {showMetaToken ? (
+                        <EyeOff className="h-3.5 w-3.5" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </div>
+                  <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                    Source actuelle :{' '}
+                    <strong className="text-slate-700 dark:text-slate-300">
+                      {systemHealth?.whatsappGateway?.tokenSource === 'runtime'
+                        ? 'Mémoire serveur active (ajoutez aussi WHATSAPP_BUSINESS_TOKEN dans Secrets pour persistance après redémarrage)'
+                        : systemHealth?.whatsappGateway?.tokenSource === 'env'
+                        ? 'Variable serveur Secrets (WHATSAPP_BUSINESS_TOKEN)'
+                        : 'Non configuré'}
+                    </strong>
+                  </p>
                 </div>
+
+                <div className="sm:col-span-2 space-y-1">
+                  <label className="block font-medium text-slate-700 dark:text-slate-300">
+                    Graph API
+                  </label>
+                  <select
+                    value={form.whatsappGraphVersion}
+                    onChange={(e) =>
+                      setForm({ ...form, whatsappGraphVersion: e.target.value })
+                    }
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-2 font-mono text-xs"
+                  >
+                    {['v25.0', 'v24.0', 'v22.0', 'v21.0'].map((ver) => (
+                      <option key={ver} value={ver}>
+                        {ver}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {phoneIdLooksLikePhoneNumber && (
+                <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50/80 dark:bg-red-950/30 p-3 flex items-start gap-2.5 text-[11px] text-red-800 dark:text-red-200">
+                  <AlertTriangle className="h-4 w-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <p className="font-semibold">
+                      Identifiant incorrect détecté : « {form.whatsappPhoneNumberId.trim()} » est un numéro de téléphone.
+                    </p>
+                    <p className="leading-relaxed">
+                      Dans l&apos;API Meta WhatsApp Cloud, le <strong>Phone Number ID</strong> est un identifiant numérique d&apos;environ 15 chiffres (sans « + ») affiché juste en dessous du numéro dans <em>Meta for Developers → WhatsApp → API Setup</em> (ainsi que dans l&apos;URL <code>graph.facebook.com/v25.0/&lt;PHONE_NUMBER_ID&gt;/messages</code>).
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={savingWhatsAppConfig || phoneIdLooksLikePhoneNumber}
+                    onClick={() => void syncWhatsAppServerConfig(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white disabled:opacity-60 whitespace-nowrap"
+                  >
+                    <KeyRound className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      {savingWhatsAppConfig
+                        ? 'Vérification...'
+                        : 'Enregistrer & Vérifier Meta WhatsApp'}
+                    </span>
+                  </button>
+
+                  {systemHealth?.whatsappGateway?.tokenSource === 'runtime' && (
+                    <button
+                      type="button"
+                      disabled={clearingWhatsAppConfig}
+                      onClick={() => void handleClearRuntimeWhatsAppConfig()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-[11px] font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-60 whitespace-nowrap"
+                    >
+                      <RotateCcw className="h-3 w-3 shrink-0" />
+                      <span>
+                        {clearingWhatsAppConfig ? 'Effacement...' : 'Effacer jeton temporaire'}
+                      </span>
+                    </button>
+                  )}
+                </div>
+
+                {gatewayVerifyReport?.metaWhatsApp && (
+                  <span
+                    className={`text-[11px] font-medium ${
+                      gatewayVerifyReport.metaWhatsApp.reachable
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-amber-700 dark:text-amber-300'
+                    }`}
+                  >
+                    {gatewayVerifyReport.metaWhatsApp.reachable
+                      ? `Connecté : ${gatewayVerifyReport.metaWhatsApp.verifiedName} (${gatewayVerifyReport.metaWhatsApp.displayPhoneNumber || 'vérifié'})`
+                      : gatewayVerifyReport.metaWhatsApp.error}
+                  </span>
+                )}
               </div>
             </div>
 
-            {/* Aperçu en direct */}
-            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 p-3.5 space-y-1.5">
-              <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-                Aperçu du SMS généré
-              </p>
-              <p className="text-xs text-slate-800 dark:text-slate-200 leading-relaxed">
-                {smsPreview}
-              </p>
+            {/* 2. Templates de rappels de rendez-vous & Paramètres Meta */}
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
+                <div className="flex items-start gap-2.5">
+                  <MessageSquare className="h-4 w-4 text-[#1598C7] dark:text-sky-400 mt-0.5 shrink-0" />
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Templates de rappels de rendez-vous (WhatsApp &amp; SMS)
+                    </h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      Sélectionnez un modèle prêt à l&apos;emploi ou personnalisez le texte et le mode de diffusion Meta Cloud API
+                    </p>
+                  </div>
+                </div>
+
+                <label className="inline-flex items-center gap-2 cursor-pointer select-none rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1.5">
+                  <input
+                    type="checkbox"
+                    checked={form.smsEnabled}
+                    onChange={(e) => setForm({ ...form, smsEnabled: e.target.checked })}
+                    className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                  />
+                  <span className="font-medium text-slate-700 dark:text-slate-200">
+                    {form.smsEnabled ? 'Rappels automatiques activés' : 'Rappels désactivés'}
+                  </span>
+                </label>
+              </div>
+
+              {/* Modèles rapides du cabinet */}
+              <div className="space-y-2">
+                <span className="block font-medium text-slate-700 dark:text-slate-300">
+                  Bibliothèque de modèles de rappel
+                </span>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {REMINDER_TEMPLATE_PRESETS.map((preset) => {
+                    const isSelected = form.smsTemplate.trim() === preset.content.trim();
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => setForm({ ...form, smsTemplate: preset.content })}
+                        className={`rounded-lg border p-2.5 text-left transition-colors ${
+                          isSelected
+                            ? 'border-sky-500 dark:border-sky-400 bg-sky-50/80 dark:bg-sky-950/40'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/50 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-900 dark:text-slate-100">
+                            {preset.label}
+                          </span>
+                          {isSelected && (
+                            <Check className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                          )}
+                        </div>
+                        <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          {preset.description}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-start">
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Délai avant rendez-vous (heures)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={72}
+                    value={form.smsHoursBefore}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        smsHoursBefore: Math.max(1, Math.min(72, Number(e.target.value) || 24)),
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono tabular-nums"
+                  />
+                  <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                    Recommandé : 24h avant le rendez-vous. Chaque envoi est tracé dans la fiche patient.
+                  </p>
+                </div>
+
+                <div className="sm:col-span-2 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block font-medium text-slate-700 dark:text-slate-300">
+                      Contenu personnalisé du message
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setForm({ ...form, smsTemplate: DEFAULT_SMS_REMINDER_SETTINGS.template })
+                      }
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-700 dark:text-sky-400 hover:underline whitespace-nowrap"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      <span>Réinitialiser le modèle</span>
+                    </button>
+                  </div>
+
+                  <textarea
+                    rows={3}
+                    maxLength={250}
+                    value={form.smsTemplate}
+                    onChange={(e) => setForm({ ...form, smsTemplate: e.target.value })}
+                    placeholder={DEFAULT_SMS_REMINDER_SETTINGS.template}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-xs leading-relaxed"
+                  />
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      <span>Variables :</span>
+                      {['{patient}', '{date}', '{heure}', '{acte}', '{praticien}', '{cabinet}', '{tel}'].map(
+                        (token) => (
+                          <button
+                            key={token}
+                            type="button"
+                            onClick={() =>
+                              setForm((prev) => ({
+                                ...prev,
+                                smsTemplate: `${prev.smsTemplate}${prev.smsTemplate.endsWith(' ') || prev.smsTemplate.length === 0 ? '' : ' '}${token}`.slice(
+                                  0,
+                                  250
+                                ),
+                              }))
+                            }
+                            className="rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
+                          >
+                            {token}
+                          </button>
+                        )
+                      )}
+                    </div>
+                    <span className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                      {smsPreview.length} car. · {smsSegmentCount} SMS
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Mode Meta Cloud API : Texte libre vs Template officiel approuvé */}
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="font-semibold text-slate-900 dark:text-slate-100">
+                      Format d&apos;envoi Meta WhatsApp Cloud API
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Utilisez « Message texte libre » pour les échanges directs, ou « Template officiel Meta » pour initier un rappel hors fenêtre 24h.
+                    </p>
+                  </div>
+                  <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setForm({ ...form, whatsappTemplateMode: 'text' })}
+                      className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                        form.whatsappTemplateMode === 'text'
+                          ? 'bg-emerald-600 text-white'
+                          : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      Message texte libre
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setForm({ ...form, whatsappTemplateMode: 'template' })}
+                      className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                        form.whatsappTemplateMode === 'template'
+                          ? 'bg-emerald-600 text-white'
+                          : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      Template officiel Meta
+                    </button>
+                  </div>
+                </div>
+
+                {form.whatsappTemplateMode === 'template' && (
+                  <div className="space-y-3 pt-2 border-t border-slate-200/70 dark:border-slate-700/60">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {META_TEMPLATE_PRESETS.map((preset) => (
+                        <button
+                          key={preset.name}
+                          type="button"
+                          onClick={() =>
+                            setForm({
+                              ...form,
+                              whatsappTemplateName: preset.name,
+                              whatsappTemplateLang: preset.lang,
+                              whatsappTemplateNoParams: preset.noParams,
+                            })
+                          }
+                          className={`rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                            form.whatsappTemplateName === preset.name
+                              ? 'border-emerald-500 bg-emerald-50/70 dark:bg-emerald-950/30'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          <p className="font-mono text-[11px] font-semibold text-slate-900 dark:text-slate-100">
+                            {preset.name}
+                          </p>
+                          <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                            {preset.description}
+                          </p>
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center">
+                      <div className="sm:col-span-5">
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                          Nom du template Meta approuvé
+                        </label>
+                        <input
+                          type="text"
+                          value={form.whatsappTemplateName}
+                          onChange={(e) =>
+                            setForm({ ...form, whatsappTemplateName: e.target.value })
+                          }
+                          placeholder="ex. hello_world ou rappel_rdv_cabinet"
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-1.5 font-mono text-xs"
+                        />
+                      </div>
+                      <div className="sm:col-span-3">
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                          Code langue
+                        </label>
+                        <input
+                          type="text"
+                          value={form.whatsappTemplateLang}
+                          onChange={(e) =>
+                            setForm({ ...form, whatsappTemplateLang: e.target.value })
+                          }
+                          placeholder="fr ou en_US"
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-1.5 font-mono text-xs"
+                        />
+                      </div>
+                      <div className="sm:col-span-4 pt-4">
+                        <label className="inline-flex items-center gap-2 cursor-pointer select-none text-[11px] text-slate-700 dark:text-slate-300">
+                          <input
+                            type="checkbox"
+                            checked={form.whatsappTemplateNoParams}
+                            onChange={(e) =>
+                              setForm({
+                                ...form,
+                                whatsappTemplateNoParams: e.target.checked,
+                              })
+                            }
+                            className="h-4 w-4 rounded border-slate-300 text-emerald-600"
+                          />
+                          <span>Template sans variables (ex. hello_world)</span>
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Aperçu en direct */}
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 p-3.5 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    Aperçu du message généré
+                  </p>
+                  <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                    Mode Meta :{' '}
+                    {form.whatsappTemplateMode === 'template' && form.whatsappTemplateName
+                      ? `template (${form.whatsappTemplateName} · ${form.whatsappTemplateLang})`
+                      : 'text (corps personnalisé)'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-800 dark:text-slate-200 leading-relaxed">
+                  {smsPreview}
+                </p>
+              </div>
             </div>
 
-            {/* Test d'envoi SMS & WhatsApp */}
+            {/* 3. Test d'envoi SMS, WhatsApp & Appels */}
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 p-4 space-y-3">
               <div>
                 <p className="font-semibold text-slate-900 dark:text-slate-100">
-                  Test d'envoi direct (Twilio SMS &amp; Meta WhatsApp)
+                  Test d&apos;envoi direct (WhatsApp, Messages SMS &amp; Appels)
                 </p>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Testez l'expédition réelle SMS (Twilio) ou WhatsApp (Meta Cloud API) sur un numéro sans impacter les rappels planifiés
+                  Testez immédiatement WhatsApp (Meta API ou wa.me), Messages (Twilio ou sms:) et Appels (tel:) sans impacter vos rappels planifiés
                 </p>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
-                <div className="sm:col-span-4">
+                <div className="sm:col-span-3">
                   <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
                     Patient exemple (optionnel)
                   </label>
@@ -3455,7 +4841,7 @@ export const SettingsView: React.FC = () => {
                   </select>
                 </div>
 
-                <div className="sm:col-span-4">
+                <div className="sm:col-span-3">
                   <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
                     Numéro de téléphone de test
                   </label>
@@ -3488,7 +4874,18 @@ export const SettingsView: React.FC = () => {
                     className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-2 text-xs font-medium text-white disabled:opacity-60 whitespace-nowrap"
                   >
                     <MessageCircle className="h-3.5 w-3.5 shrink-0" />
-                    <span>{sendingWhatsAppTest ? 'Meta...' : 'Tester WA'}</span>
+                    <span>{sendingWhatsAppTest ? 'WA...' : 'Tester WA'}</span>
+                  </button>
+                </div>
+
+                <div className="sm:col-span-2">
+                  <button
+                    type="button"
+                    onClick={handleSendTestCall}
+                    className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-800 hover:bg-slate-900 px-3 py-2 text-xs font-medium text-white whitespace-nowrap"
+                  >
+                    <Phone className="h-3.5 w-3.5 shrink-0" />
+                    <span>Tester Appel</span>
                   </button>
                 </div>
               </div>
@@ -3512,8 +4909,8 @@ export const SettingsView: React.FC = () => {
                       <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
                       <span>
                         {testResult.delivered
-                          ? `${testResult.channel} réel envoyé (${testResult.mode}) vers ${testResult.phone}`
-                          : `Test ${testResult.channel} vérifié (${testResult.mode}) pour ${testResult.phone}`}
+                          ? `${testResult.channel} exécuté (${testResult.mode}) vers ${testResult.phone}`
+                          : `Test ${testResult.channel} prêt (${testResult.mode}) pour ${testResult.phone}`}
                       </span>
                     </span>
                     <span className="font-mono tabular-nums text-[11px] text-slate-600 dark:text-slate-300">
@@ -3529,22 +4926,42 @@ export const SettingsView: React.FC = () => {
                       {testResult.detail}
                     </p>
                   )}
-                  {testResult.waUrl && (
-                    <a
-                      href={testResult.waUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 hover:underline"
-                    >
-                      <ExternalLink className="h-3 w-3 shrink-0" />
-                      <span>Ouvrir le lien WhatsApp généré (wa.me)</span>
-                    </a>
-                  )}
+                  <div className="flex flex-wrap items-center gap-3">
+                    {testResult.waUrl && (
+                      <a
+                        href={testResult.waUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 hover:underline"
+                      >
+                        <ExternalLink className="h-3 w-3 shrink-0" />
+                        <span>Ouvrir le lien WhatsApp généré (wa.me)</span>
+                      </a>
+                    )}
+                    {testResult.smsUri && (
+                      <a
+                        href={testResult.smsUri}
+                        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-sky-700 dark:text-sky-400 hover:underline"
+                      >
+                        <ExternalLink className="h-3 w-3 shrink-0" />
+                        <span>Ouvrir l&apos;application Messages (sms:)</span>
+                      </a>
+                    )}
+                    {testResult.telUri && (
+                      <a
+                        href={testResult.telUri}
+                        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-800 dark:text-slate-200 hover:underline"
+                      >
+                        <Phone className="h-3 w-3 shrink-0" />
+                        <span>Composer l&apos;appel téléphonique (tel:)</span>
+                      </a>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
 
-            {/* Configuration Twilio & Meta WhatsApp Business Cloud API (Variables serveur sécurisées) */}
+            {/* 4. Configuration Twilio & Meta WhatsApp Business Cloud API (Variables serveur sécurisées) */}
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
                 <div>
@@ -3552,7 +4969,7 @@ export const SettingsView: React.FC = () => {
                     Passerelles Opérateur : Twilio SMS &amp; Meta WhatsApp Cloud API
                   </p>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                    Par sécurité, vos jetons et secrets API sont lus uniquement côté serveur (Variables d'environnement / Secrets).
+                    Par sécurité, vos jetons et secrets API sont conservés uniquement côté serveur.
                   </p>
                 </div>
                 <button
@@ -3568,13 +4985,13 @@ export const SettingsView: React.FC = () => {
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {/* Twilio Checklist */}
-                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/30 p-3.5 space-y-2">
+                <div className="min-w-0 overflow-hidden rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/30 p-3.5 space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-slate-900 dark:text-slate-100">
                       1. Twilio SMS
                     </span>
                     <span
-                      className={`text-[11px] font-semibold ${
+                      className={`text-[11px] font-semibold shrink-0 ${
                         systemHealth?.smsGateway.provider === 'twilio'
                           ? 'text-emerald-700 dark:text-emerald-400'
                           : 'text-amber-700 dark:text-amber-400'
@@ -3585,7 +5002,7 @@ export const SettingsView: React.FC = () => {
                         : 'En attente de clés'}
                     </span>
                   </div>
-                  <div className="space-y-1 text-[11px]">
+                  <div className="space-y-1.5 text-[11px]">
                     {[
                       {
                         key: 'TWILIO_ACCOUNT_SID',
@@ -3595,20 +5012,20 @@ export const SettingsView: React.FC = () => {
                       {
                         key: 'TWILIO_AUTH_TOKEN',
                         ok: Boolean(systemHealth?.smsGateway.envChecklist?.authToken),
-                        note: 'Secret Twilio Console',
+                        note: 'Secret Twilio',
                       },
                       {
                         key: 'TWILIO_FROM_NUMBER',
                         ok: Boolean(systemHealth?.smsGateway.envChecklist?.senderNumberOrService),
-                        note: '+212... ou TWILIO_MESSAGING_SERVICE_SID',
+                        note: '+212... ou SID',
                       },
                     ].map((item) => (
-                      <div key={item.key} className="flex items-center justify-between gap-2">
-                        <code className="font-mono text-[10px] text-slate-700 dark:text-slate-300">
+                      <div key={item.key} className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 min-w-0">
+                        <code className="font-mono text-[10px] text-slate-700 dark:text-slate-300 break-all">
                           {item.key}
                         </code>
                         <span
-                          className={`text-[10px] font-medium whitespace-nowrap ${
+                          className={`text-[10px] font-medium text-right break-words min-w-0 ${
                             item.ok
                               ? 'text-emerald-700 dark:text-emerald-400'
                               : 'text-slate-500 dark:text-slate-400'
@@ -3621,7 +5038,7 @@ export const SettingsView: React.FC = () => {
                   </div>
                   {gatewayVerifyReport?.twilio && (
                     <p
-                      className={`text-[11px] pt-1 border-t border-slate-200/70 dark:border-slate-700/60 ${
+                      className={`text-[11px] pt-1 border-t border-slate-200/70 dark:border-slate-700/60 break-words ${
                         gatewayVerifyReport.twilio.reachable
                           ? 'text-emerald-700 dark:text-emerald-400'
                           : 'text-amber-700 dark:text-amber-300'
@@ -3636,13 +5053,13 @@ export const SettingsView: React.FC = () => {
                 </div>
 
                 {/* Meta WhatsApp Checklist */}
-                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/30 p-3.5 space-y-2">
+                <div className="min-w-0 overflow-hidden rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/30 p-3.5 space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-slate-900 dark:text-slate-100">
                       2. Meta WhatsApp Cloud API
                     </span>
                     <span
-                      className={`text-[11px] font-semibold ${
+                      className={`text-[11px] font-semibold shrink-0 ${
                         systemHealth?.whatsappGateway?.provider === 'whatsapp_cloud_api'
                           ? 'text-emerald-700 dark:text-emerald-400'
                           : 'text-amber-700 dark:text-amber-400'
@@ -3653,17 +5070,17 @@ export const SettingsView: React.FC = () => {
                         : 'En attente de clés'}
                     </span>
                   </div>
-                  <div className="space-y-1 text-[11px]">
+                  <div className="space-y-1.5 text-[11px]">
                     {[
                       {
                         key: 'WHATSAPP_BUSINESS_TOKEN',
                         ok: Boolean(systemHealth?.whatsappGateway?.envChecklist?.accessToken),
-                        note: 'Token System User Meta',
+                        note: 'Token Meta',
                       },
                       {
                         key: 'WHATSAPP_PHONE_NUMBER_ID',
                         ok: Boolean(systemHealth?.whatsappGateway?.envChecklist?.phoneNumberId),
-                        note: 'ID numéro WhatsApp Business',
+                        note: 'ID numérique (~15 chiffres)',
                       },
                       {
                         key: 'WHATSAPP_TEMPLATE_NAME',
@@ -3673,15 +5090,15 @@ export const SettingsView: React.FC = () => {
                       {
                         key: 'WHATSAPP_WEBHOOK_VERIFY_TOKEN',
                         ok: Boolean(systemHealth?.whatsappGateway?.envChecklist?.webhookVerifyToken),
-                        note: 'Optionnel (Webhook Meta)',
+                        note: 'Optionnel (Webhook)',
                       },
                     ].map((item) => (
-                      <div key={item.key} className="flex items-center justify-between gap-2">
-                        <code className="font-mono text-[10px] text-slate-700 dark:text-slate-300">
+                      <div key={item.key} className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 min-w-0">
+                        <code className="font-mono text-[10px] text-slate-700 dark:text-slate-300 break-all">
                           {item.key}
                         </code>
                         <span
-                          className={`text-[10px] font-medium whitespace-nowrap ${
+                          className={`text-[10px] font-medium text-right break-words min-w-0 ${
                             item.ok
                               ? 'text-emerald-700 dark:text-emerald-400'
                               : 'text-slate-500 dark:text-slate-400'
@@ -3694,7 +5111,7 @@ export const SettingsView: React.FC = () => {
                   </div>
                   {gatewayVerifyReport?.metaWhatsApp && (
                     <p
-                      className={`text-[11px] pt-1 border-t border-slate-200/70 dark:border-slate-700/60 ${
+                      className={`text-[11px] pt-1 border-t border-slate-200/70 dark:border-slate-700/60 break-words ${
                         gatewayVerifyReport.metaWhatsApp.reachable
                           ? 'text-emerald-700 dark:text-emerald-400'
                           : 'text-amber-700 dark:text-amber-300'
@@ -3703,7 +5120,7 @@ export const SettingsView: React.FC = () => {
                       {gatewayVerifyReport.metaWhatsApp.reachable
                         ? `Connecté : ${gatewayVerifyReport.metaWhatsApp.verifiedName} (${gatewayVerifyReport.metaWhatsApp.displayPhoneNumber || 'numéro vérifié'})`
                         : gatewayVerifyReport.metaWhatsApp.error ||
-                          'Ajoutez WHATSAPP_BUSINESS_TOKEN et WHATSAPP_PHONE_NUMBER_ID dans Secrets.'}
+                          'Ajoutez WHATSAPP_BUSINESS_TOKEN et WHATSAPP_PHONE_NUMBER_ID ci-dessus ou dans Secrets.'}
                     </p>
                   )}
                 </div>
@@ -3711,10 +5128,10 @@ export const SettingsView: React.FC = () => {
 
               {typeof window !== 'undefined' && (() => {
                 const isPrivateDevPreview = window.location.origin.includes('://ais-dev-');
-                const publicOrigin = isPrivateDevPreview
+                const publicUrlForMeta = isPrivateDevPreview
                   ? window.location.origin.replace('://ais-dev-', '://ais-pre-')
                   : window.location.origin;
-                const publicWebhookUrl = `${publicOrigin}/api/whatsapp/webhook`;
+                const publicWebhookUrl = `${publicUrlForMeta}/api/whatsapp/webhook`;
                 return (
                   <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/40 px-3 py-2.5 space-y-1.5 text-[11px]">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3749,7 +5166,7 @@ export const SettingsView: React.FC = () => {
               })()}
             </div>
 
-            {/* Envoi groupé des rappels dus */}
+            {/* 5. Envoi groupé des rappels dus */}
             <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <p className="font-medium text-slate-900 dark:text-slate-100">
@@ -3782,7 +5199,7 @@ export const SettingsView: React.FC = () => {
           <span className="text-[11px] text-slate-500 dark:text-slate-400 self-center">
             {activeTab === 'general'
               ? "Les paramètres fiscaux et horaires s'appliquent à l'ensemble du cabinet."
-              : "Les modifications du modèle s'appliquent aux prochains rappels automatiques."}
+              : "Les modèles de rappel et l'identifiant Meta s'appliquent aux prochains envois."}
           </span>
           <button
             type="submit"
@@ -3793,6 +5210,7 @@ export const SettingsView: React.FC = () => {
           </button>
         </div>
       </form>
+      )}
 
       {/* Affichage & Espace de travail (Plein écran) */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3 text-xs">

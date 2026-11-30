@@ -78,7 +78,9 @@ export function useAppointmentNotifications({
     }
   });
 
-  const notifiedKeysRef = useRef<Set<string>>(readNotifiedKeys(todayISO()));
+  const initialDate = todayISO();
+  const notifiedDateRef = useRef<string>(initialDate);
+  const notifiedKeysRef = useRef<Set<string>>(readNotifiedKeys(initialDate));
   const onSelectRef = useRef(onSelectAppointment);
   const onToastRef = useRef(onToast);
 
@@ -96,6 +98,11 @@ export function useAppointmentNotifications({
     }
 
     const today = todayISO();
+    if (notifiedDateRef.current !== today) {
+      notifiedDateRef.current = today;
+      notifiedKeysRef.current = readNotifiedKeys(today);
+    }
+
     const nowMs = Date.now();
     const notifiedSet = notifiedKeysRef.current;
     let changed = false;

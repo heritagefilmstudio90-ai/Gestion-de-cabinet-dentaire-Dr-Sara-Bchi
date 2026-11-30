@@ -10,7 +10,7 @@ export const PrintModal: React.FC = () => {
 
   const clinicName = clinicSettings?.clinicName || 'Cabinet Dentaire Dr. Sara Bchi';
   const clinicSubtitle = clinicSettings?.subtitle || 'Chirurgien - Dentiste';
-  const clinicPhone = clinicSettings?.phone || '+212 532 101 351';
+  const clinicPhone = clinicSettings?.phone || '+212603710593';
 
   return (
     <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/60 dark:bg-black/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto print:static print:bg-white print:p-0">

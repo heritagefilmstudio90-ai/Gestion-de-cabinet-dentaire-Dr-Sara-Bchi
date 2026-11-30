@@ -1,10 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
   Clock,
+  ExternalLink,
   Plus,
   Search,
+  Send,
   Trash2,
   UserCheck,
   X,
@@ -19,7 +22,13 @@ import {
 import { useClinic } from '../context/ClinicContext';
 import { addDaysISO, computeWaitingMinutes, formatDateFR, generateSafeId, todayISO } from '../lib/formatters';
 import { fetchSystemHealth, SystemHealthReport } from '../lib/smsGateway';
-import { formatSmsReminderMessage, resolveSmsReminderSettings } from '../lib/smsReminders';
+import {
+  buildWhatsAppUrl,
+  formatSmsReminderMessage,
+  normalizePhoneDigitsForWhatsApp,
+  REMINDER_TEMPLATE_PRESETS,
+  resolveSmsReminderSettings,
+} from '../lib/smsReminders';
 import { Appointment, AppointmentStatus, canAccessSection } from '../types/dental';
 import { AccessDeniedView } from './AccessDeniedView';
 
@@ -79,6 +88,7 @@ export const AppointmentsView: React.FC = () => {
     clearAgendaFocus,
     saveRecord,
     removeRecord,
+    gatewayCapabilities,
     sendAppointmentReminder,
     logActivity,
     openPatientFile,
@@ -106,6 +116,11 @@ export const AppointmentsView: React.FC = () => {
   const [sendingReminderKey, setSendingReminderKey] = useState<string | null>(null);
   const [reminderDraft, setReminderDraft] = useState<string>('');
   const [systemHealth, setSystemHealth] = useState<SystemHealthReport | null>(null);
+  const [whatsappPreviewApt, setWhatsappPreviewApt] = useState<Appointment | null>(null);
+  const [whatsappPreviewText, setWhatsappPreviewText] = useState<string>('');
+  const [whatsappPreviewMode, setWhatsappPreviewMode] = useState<'text' | 'template'>('text');
+  const [whatsappPreviewError, setWhatsappPreviewError] = useState<string | null>(null);
+  const [sendingWhatsappModal, setSendingWhatsappModal] = useState(false);
 
   useEffect(() => {
     void fetchSystemHealth().then(setSystemHealth);
@@ -201,10 +216,11 @@ export const AppointmentsView: React.FC = () => {
     return map;
   }, [patients]);
 
-  const smsTemplate = useMemo(
-    () => resolveSmsReminderSettings(clinicSettings).template,
+  const resolvedSmsSettings = useMemo(
+    () => resolveSmsReminderSettings(clinicSettings),
     [clinicSettings]
   );
+  const smsTemplate = resolvedSmsSettings.template;
 
   const defaultSelectedAptMessage = useMemo(() => {
     if (!selectedApt) return '';
@@ -217,6 +233,105 @@ export const AppointmentsView: React.FC = () => {
 
   const getAptPhone = (apt: Appointment): string =>
     (apt.patientPhone || patientPhoneById.get(apt.patientId) || '').trim();
+
+  const effectiveMetaTemplateName = (
+    resolvedSmsSettings.whatsappTemplateName ||
+    systemHealth?.whatsappGateway?.templateName ||
+    ''
+  ).trim();
+  const effectiveMetaTemplateLang = (
+    resolvedSmsSettings.whatsappTemplateLang ||
+    systemHealth?.whatsappGateway?.templateLang ||
+    'fr'
+  ).trim();
+  const effectiveMetaTemplateNoParams = Boolean(
+    resolvedSmsSettings.whatsappTemplateNoParams ||
+      systemHealth?.whatsappGateway?.templateNoParams ||
+      effectiveMetaTemplateName.toLowerCase() === 'hello_world'
+  );
+  const isWhatsAppApiConfigured = Boolean(
+    gatewayCapabilities.whatsappConfigured || systemHealth?.whatsappGateway?.configured
+  );
+
+  const openWhatsAppPreviewModal = (apt: Appointment, initialMessage?: string) => {
+    if (!permissions.canManageRecalls) return;
+    const phone = getAptPhone(apt);
+    if (!phone) {
+      showToast(`Aucun numéro de téléphone enregistré pour ${apt.patientName}.`, 'error');
+      return;
+    }
+    const defaultMsg =
+      initialMessage?.trim() || formatSmsReminderMessage(smsTemplate, apt, clinicSettings);
+    setWhatsappPreviewApt(apt);
+    setWhatsappPreviewText(defaultMsg);
+    setWhatsappPreviewMode(
+      resolvedSmsSettings.whatsappTemplateMode === 'template' && Boolean(effectiveMetaTemplateName)
+        ? 'template'
+        : 'text'
+    );
+    setWhatsappPreviewError(null);
+  };
+
+  const handleConfirmSendWhatsAppModal = async () => {
+    if (!whatsappPreviewApt || sendingWhatsappModal) return;
+    const trimmed = whatsappPreviewText.trim();
+    if (!trimmed) {
+      setWhatsappPreviewError('Veuillez saisir le contenu du message avant envoi.');
+      return;
+    }
+    const phone = getAptPhone(whatsappPreviewApt);
+    if (!phone) {
+      setWhatsappPreviewError('Aucun numéro de téléphone enregistré pour ce patient.');
+      return;
+    }
+
+    setSendingWhatsappModal(true);
+    setWhatsappPreviewError(null);
+    try {
+      const ok = await sendAppointmentReminder(whatsappPreviewApt, 'WhatsApp', {
+        isAuto: false,
+        customMessage: trimmed,
+        templateMode: whatsappPreviewMode,
+        templateName:
+          whatsappPreviewMode === 'template' && effectiveMetaTemplateName
+            ? effectiveMetaTemplateName
+            : undefined,
+        templateLang:
+          whatsappPreviewMode === 'template' ? effectiveMetaTemplateLang : undefined,
+        templateNoParams:
+          whatsappPreviewMode === 'template' ? effectiveMetaTemplateNoParams : undefined,
+      });
+
+      if (!ok) {
+        setWhatsappPreviewError("Impossible d'envoyer le message WhatsApp pour ce rendez-vous.");
+        return;
+      }
+
+      logActivity({
+        category: 'patient',
+        title: isWhatsAppApiConfigured
+          ? `Message WhatsApp Business API envoyé (${whatsappPreviewApt.patientName})`
+          : `Message WhatsApp préparé (${whatsappPreviewApt.patientName})`,
+        detail: `RDV du ${formatDateFR(whatsappPreviewApt.date)} à ${whatsappPreviewApt.startTime} · Tél ${phone}`,
+        section: 'appointments',
+        patientId: whatsappPreviewApt.patientId,
+      });
+      showToast(
+        isWhatsAppApiConfigured
+          ? `Message WhatsApp envoyé via API à ${whatsappPreviewApt.patientName}.`
+          : `WhatsApp ouvert pour ${whatsappPreviewApt.patientName} et journalisé.`,
+        'success'
+      );
+      setWhatsappPreviewApt(null);
+    } catch (err) {
+      const errMsg =
+        err instanceof Error ? err.message : "Erreur lors de l'envoi via l'API WhatsApp.";
+      setWhatsappPreviewError(errMsg);
+      showToast(errMsg, 'error');
+    } finally {
+      setSendingWhatsappModal(false);
+    }
+  };
 
   const handleSendAppointmentReminder = async (
     apt: Appointment,
@@ -244,10 +359,9 @@ export const AppointmentsView: React.FC = () => {
       }
 
       if (channel === 'WhatsApp') {
-        const isApiMode = Boolean(systemHealth?.whatsappGateway?.configured);
         logActivity({
           category: 'patient',
-          title: isApiMode
+          title: isWhatsAppApiConfigured
             ? `Rappel WhatsApp Business API envoyé (${apt.patientName})`
             : `Rappel WhatsApp envoyé (${apt.patientName})`,
           detail: `RDV du ${formatDateFR(apt.date)} à ${apt.startTime} (${apt.actType}) · Tél ${phone}`,
@@ -255,20 +369,28 @@ export const AppointmentsView: React.FC = () => {
           patientId: apt.patientId,
         });
         showToast(
-          isApiMode
+          isWhatsAppApiConfigured
             ? `Rappel WhatsApp Business API envoyé à ${apt.patientName}.`
             : `WhatsApp prêt pour ${apt.patientName} et journalisé.`,
           'success'
         );
       } else if (channel === 'SMS') {
+        const isSmsApiMode = Boolean(gatewayCapabilities.smsConfigured || systemHealth?.smsGateway?.configured);
         logActivity({
           category: 'patient',
-          title: `Rappel SMS envoyé (${apt.patientName})`,
+          title: isSmsApiMode
+            ? `Rappel SMS envoyé (${apt.patientName})`
+            : `Messages (SMS) ouvert (${apt.patientName})`,
           detail: `RDV du ${formatDateFR(apt.date)} à ${apt.startTime} (${apt.actType}) · Tél ${phone}`,
           section: 'appointments',
           patientId: apt.patientId,
         });
-        showToast(`Rappel SMS enregistré pour ${apt.patientName}.`, 'success');
+        showToast(
+          isSmsApiMode
+            ? `Rappel SMS envoyé à ${apt.patientName}.`
+            : `Messages (SMS) ouvert pour ${apt.patientName} et journalisé.`,
+          'success'
+        );
       } else {
         logActivity({
           category: 'patient',
@@ -782,7 +904,7 @@ export const AppointmentsView: React.FC = () => {
           </span>
           <span className="inline-flex items-center gap-1 font-mono">
             <Phone className="h-3 w-3 text-sky-600 dark:text-sky-400" />
-            <span>{clinicSettings?.phone || '+212 532 101 351'}</span>
+            <span>{clinicSettings?.phone || '+212603710593'}</span>
           </span>
         </div>
       </div>
@@ -1078,40 +1200,40 @@ export const AppointmentsView: React.FC = () => {
 
                               {permissions.canManageRecalls && (
                                 <div
-                                  className="grid grid-cols-3 gap-1.5 pt-1 border-t border-black/10 dark:border-white/10"
+                                  className="space-y-1.5 pt-1.5 border-t border-black/10 dark:border-white/10"
                                   onClick={(e) => e.stopPropagation()}
                                 >
                                   <button
                                     type="button"
                                     disabled={!phone || isBusyAny}
-                                    onClick={() => void handleSendAppointmentReminder(apt, 'WhatsApp')}
-                                    className="min-h-[38px] inline-flex items-center justify-center gap-1 rounded-lg bg-emerald-600 px-2 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-45"
+                                    onClick={() => openWhatsAppPreviewModal(apt)}
+                                    className="w-full min-h-[38px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-45"
                                   >
                                     <MessageCircle className="h-3.5 w-3.5 shrink-0" />
-                                    <span className="truncate">
-                                      {sendingReminderKey === `${apt.id}:WhatsApp` ? '...' : 'WhatsApp'}
-                                    </span>
+                                    <span>Envoyer message WhatsApp</span>
                                   </button>
-                                  <button
-                                    type="button"
-                                    disabled={!phone || isBusyAny}
-                                    onClick={() => void handleSendAppointmentReminder(apt, 'SMS')}
-                                    className="min-h-[38px] inline-flex items-center justify-center gap-1 rounded-lg bg-sky-600 px-2 py-1.5 text-[11px] font-semibold text-white hover:bg-sky-700 disabled:opacity-45"
-                                  >
-                                    <MessageSquare className="h-3.5 w-3.5 shrink-0" />
-                                    <span>
-                                      {sendingReminderKey === `${apt.id}:SMS` ? '...' : 'SMS'}
-                                    </span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={!phone || isBusyAny}
-                                    onClick={() => void handleSendAppointmentReminder(apt, 'Appel')}
-                                    className="min-h-[38px] inline-flex items-center justify-center gap-1 rounded-lg bg-slate-800 dark:bg-slate-700 px-2 py-1.5 text-[11px] font-semibold text-white hover:bg-slate-900 disabled:opacity-45"
-                                  >
-                                    <PhoneCall className="h-3.5 w-3.5 shrink-0" />
-                                    <span>Appeler</span>
-                                  </button>
+                                  <div className="grid grid-cols-2 gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={!phone || isBusyAny}
+                                      onClick={() => void handleSendAppointmentReminder(apt, 'SMS')}
+                                      className="min-h-[36px] inline-flex items-center justify-center gap-1 rounded-lg bg-sky-600 px-2 py-1.5 text-[11px] font-semibold text-white hover:bg-sky-700 disabled:opacity-45"
+                                    >
+                                      <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+                                      <span>
+                                        {sendingReminderKey === `${apt.id}:SMS` ? '...' : 'SMS'}
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={!phone || isBusyAny}
+                                      onClick={() => void handleSendAppointmentReminder(apt, 'Appel')}
+                                      className="min-h-[36px] inline-flex items-center justify-center gap-1 rounded-lg bg-slate-800 dark:bg-slate-700 px-2 py-1.5 text-[11px] font-semibold text-white hover:bg-slate-900 disabled:opacity-45"
+                                    >
+                                      <PhoneCall className="h-3.5 w-3.5 shrink-0" />
+                                      <span>Appeler</span>
+                                    </button>
+                                  </div>
                                 </div>
                               )}
                             </div>
@@ -1239,23 +1361,23 @@ export const AppointmentsView: React.FC = () => {
                                       )}
                                       {permissions.canManageRecalls && (
                                         <div
-                                          className="mt-1.5 pt-1.5 border-t border-black/10 dark:border-white/10 flex flex-wrap items-center justify-between gap-1"
+                                          className="mt-1.5 pt-1.5 border-t border-black/10 dark:border-white/10 space-y-1"
                                           onClick={(e) => e.stopPropagation()}
                                         >
-                                          <div className="flex items-center gap-1">
+                                          <div className="flex flex-wrap items-center gap-1">
                                             <button
                                               type="button"
                                               disabled={!phone || isBusyAny}
                                               title={
                                                 phone
-                                                  ? `Rappel WhatsApp Business à ${apt.patientName}`
+                                                  ? `Prévisualiser et envoyer un message WhatsApp à ${apt.patientName}`
                                                   : 'Téléphone manquant'
                                               }
-                                              onClick={() => void handleSendAppointmentReminder(apt, 'WhatsApp')}
-                                              className="inline-flex items-center gap-1 rounded bg-emerald-600/90 hover:bg-emerald-700 px-1.5 py-0.5 text-[10px] font-semibold text-white disabled:opacity-40"
+                                              onClick={() => openWhatsAppPreviewModal(apt)}
+                                              className="inline-flex items-center gap-1 rounded bg-emerald-600/95 hover:bg-emerald-700 px-2 py-0.5 text-[10px] font-semibold text-white disabled:opacity-40"
                                             >
                                               <MessageCircle className="h-3 w-3 shrink-0" />
-                                              <span>WA</span>
+                                              <span>Envoyer message WhatsApp</span>
                                             </button>
                                             <button
                                               type="button"
@@ -1280,9 +1402,9 @@ export const AppointmentsView: React.FC = () => {
                                             </button>
                                           </div>
                                           {apt.reminderStatus && apt.reminderStatus !== 'Non envoyé' && (
-                                            <span className="text-[10px] font-medium opacity-85 truncate max-w-[110px]">
+                                            <p className="text-[10px] font-medium opacity-85 truncate">
                                               {apt.reminderStatus}
-                                            </span>
+                                            </p>
                                           )}
                                         </div>
                                       )}
@@ -1353,17 +1475,18 @@ export const AppointmentsView: React.FC = () => {
                               <p className="truncate opacity-80">{apt.actType}</p>
                               {permissions.canManageRecalls && (
                                 <div
-                                  className="mt-1.5 pt-1 border-t border-black/10 dark:border-white/10 flex items-center gap-1"
+                                  className="mt-1.5 pt-1 border-t border-black/10 dark:border-white/10 flex flex-wrap items-center gap-1"
                                   onClick={(e) => e.stopPropagation()}
                                 >
                                   <button
                                     type="button"
                                     disabled={!phone || isBusyAny}
-                                    title="WhatsApp Business"
-                                    onClick={() => void handleSendAppointmentReminder(apt, 'WhatsApp')}
-                                    className="rounded bg-emerald-600/90 hover:bg-emerald-700 px-1.5 py-0.5 text-[10px] font-semibold text-white disabled:opacity-40"
+                                    title="Prévisualiser et envoyer un message WhatsApp"
+                                    onClick={() => openWhatsAppPreviewModal(apt)}
+                                    className="inline-flex items-center gap-1 rounded bg-emerald-600/95 hover:bg-emerald-700 px-1.5 py-0.5 text-[10px] font-semibold text-white disabled:opacity-40"
                                   >
-                                    WA
+                                    <MessageCircle className="h-2.5 w-2.5 shrink-0" />
+                                    <span>Envoyer message WhatsApp</span>
                                   </button>
                                   <button
                                     type="button"
@@ -1639,44 +1762,40 @@ export const AppointmentsView: React.FC = () => {
                           Renseignez un numéro de téléphone dans la fiche patient pour activer l&apos;envoi.
                         </p>
                       ) : (
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <div className="space-y-2">
                           <button
                             type="button"
                             disabled={Boolean(sendingReminderKey)}
-                            onClick={() =>
-                              void handleSendAppointmentReminder(selectedApt, 'WhatsApp', reminderDraft)
-                            }
-                            className="min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-2.5 py-2 text-xs font-semibold text-white transition-colors disabled:opacity-60"
+                            onClick={() => openWhatsAppPreviewModal(selectedApt, reminderDraft)}
+                            className="w-full min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-2 text-xs font-semibold text-white transition-colors disabled:opacity-60"
                           >
-                            <MessageCircle className="h-3.5 w-3.5 shrink-0" />
-                            <span>
-                              {sendingReminderKey === `${selectedApt.id}:WhatsApp`
-                                ? 'Envoi...'
-                                : 'WhatsApp'}
-                            </span>
+                            <MessageCircle className="h-4 w-4 shrink-0" />
+                            <span>Envoyer message WhatsApp</span>
                           </button>
-                          <button
-                            type="button"
-                            disabled={Boolean(sendingReminderKey)}
-                            onClick={() =>
-                              void handleSendAppointmentReminder(selectedApt, 'SMS', reminderDraft)
-                            }
-                            className="min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 px-2.5 py-2 text-xs font-semibold text-white transition-colors disabled:opacity-60"
-                          >
-                            <MessageSquare className="h-3.5 w-3.5 shrink-0" />
-                            <span>
-                              {sendingReminderKey === `${selectedApt.id}:SMS` ? 'Envoi...' : 'SMS'}
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={Boolean(sendingReminderKey)}
-                            onClick={() => void handleSendAppointmentReminder(selectedApt, 'Appel')}
-                            className="min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 px-2.5 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 transition-colors disabled:opacity-60"
-                          >
-                            <PhoneCall className="h-3.5 w-3.5 shrink-0" />
-                            <span>Appeler</span>
-                          </button>
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              disabled={Boolean(sendingReminderKey)}
+                              onClick={() =>
+                                void handleSendAppointmentReminder(selectedApt, 'SMS', reminderDraft)
+                              }
+                              className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 px-2.5 py-2 text-xs font-semibold text-white transition-colors disabled:opacity-60"
+                            >
+                              <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+                              <span>
+                                {sendingReminderKey === `${selectedApt.id}:SMS` ? 'Envoi...' : 'SMS'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={Boolean(sendingReminderKey)}
+                              onClick={() => void handleSendAppointmentReminder(selectedApt, 'Appel')}
+                              className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 px-2.5 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 transition-colors disabled:opacity-60"
+                            >
+                              <PhoneCall className="h-3.5 w-3.5 shrink-0" />
+                              <span>Appeler</span>
+                            </button>
+                          </div>
                         </div>
                       )}
                     </div>
@@ -1994,6 +2113,248 @@ export const AppointmentsView: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* WhatsApp Preview & Manual Send Modal */}
+      {whatsappPreviewApt && (() => {
+        const rawPhone = getAptPhone(whatsappPreviewApt);
+        const waDigits = normalizePhoneDigitsForWhatsApp(rawPhone);
+        const fallbackWaHref = buildWhatsAppUrl(rawPhone, whatsappPreviewText);
+        return (
+          <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/55 dark:bg-black/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
+            <div className="my-auto w-full max-w-xl rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[92dvh] overflow-y-auto space-y-4">
+              <div className="flex items-start justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-3">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <div className="rounded-lg bg-emerald-50 dark:bg-emerald-950/60 p-2 text-emerald-600 dark:text-emerald-400 shrink-0">
+                    <MessageCircle className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                      Envoyer message WhatsApp
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                      {whatsappPreviewApt.patientName} · <span className="font-mono">{rawPhone}</span>
+                      {waDigits ? ` (wa.me/${waDigits})` : ''}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={sendingWhatsappModal}
+                  onClick={() => setWhatsappPreviewApt(null)}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 px-3 py-2 text-[11px]">
+                <span className="text-slate-600 dark:text-slate-300">
+                  RDV : <strong>{formatDateFR(whatsappPreviewApt.date)}</strong> à{' '}
+                  <strong className="font-mono">{whatsappPreviewApt.startTime}</strong> · {whatsappPreviewApt.actType}
+                </span>
+                <span
+                  className={`font-semibold ${
+                    isWhatsAppApiConfigured
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-amber-700 dark:text-amber-300'
+                  }`}
+                >
+                  {isWhatsAppApiConfigured
+                    ? `Meta Cloud API (${systemHealth?.whatsappGateway?.graphVersion || 'v25.0'})`
+                    : 'Lien direct wa.me (API non configurée)'}
+                </span>
+              </div>
+
+              {/* Sélection rapide de modèle */}
+              <div className="space-y-1.5 text-xs">
+                <p className="font-medium text-slate-700 dark:text-slate-300">
+                  Modèles rapides de rappel
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  {REMINDER_TEMPLATE_PRESETS.map((preset) => {
+                    const formattedPreset = formatSmsReminderMessage(
+                      preset.content,
+                      whatsappPreviewApt,
+                      clinicSettings
+                    );
+                    const isActive = whatsappPreviewText.trim() === formattedPreset.trim();
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => setWhatsappPreviewText(formattedPreset)}
+                        className={`rounded-lg border px-2.5 py-1.5 text-left text-[11px] transition-colors flex items-center justify-between gap-2 ${
+                          isActive
+                            ? 'border-emerald-500 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200 font-semibold'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/50 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <span className="truncate">{preset.label}</span>
+                        {isActive && <Check className="h-3.5 w-3.5 text-emerald-600 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {isWhatsAppApiConfigured && effectiveMetaTemplateName && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 px-3 py-2 text-[11px]">
+                  <span className="font-medium text-slate-700 dark:text-slate-300">
+                    Format API Meta :
+                  </span>
+                  <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setWhatsappPreviewMode('text')}
+                      className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                        whatsappPreviewMode === 'text'
+                          ? 'bg-emerald-600 text-white'
+                          : 'text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      Message texte personnalisé
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setWhatsappPreviewMode('template')}
+                      className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                        whatsappPreviewMode === 'template'
+                          ? 'bg-emerald-600 text-white'
+                          : 'text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      Template Meta ({effectiveMetaTemplateName})
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-1.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="whatsapp-modal-message"
+                    className="font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    Contenu du message
+                  </label>
+                  <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                    {whatsappPreviewText.length}/1000 car.
+                  </span>
+                </div>
+                <textarea
+                  id="whatsapp-modal-message"
+                  rows={4}
+                  maxLength={1000}
+                  value={whatsappPreviewText}
+                  onChange={(e) => setWhatsappPreviewText(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-xs leading-relaxed focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+
+              {/* Prévisualisation visuelle WhatsApp */}
+              <div className="rounded-xl border border-emerald-200/80 dark:border-emerald-900/50 bg-[#efeae2] dark:bg-slate-800/80 p-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
+                  <span>Prévisualisation du message WhatsApp</span>
+                  {whatsappPreviewMode === 'template' && effectiveMetaTemplateName && (
+                    <span className="font-mono lowercase">
+                      template: {effectiveMetaTemplateName} ({effectiveMetaTemplateLang})
+                    </span>
+                  )}
+                </div>
+                <div className="ml-auto max-w-[92%] rounded-xl rounded-tr-none bg-[#d9fdd3] dark:bg-emerald-900/70 px-3.5 py-2.5 text-xs text-slate-900 dark:text-slate-100 shadow-xs space-y-1.5">
+                  {whatsappPreviewMode === 'template' && effectiveMetaTemplateName ? (
+                    effectiveMetaTemplateNoParams ? (
+                      <p className="leading-relaxed">
+                        Template officiel Meta <strong>{effectiveMetaTemplateName}</strong> (langue{' '}
+                        <code className="font-mono">{effectiveMetaTemplateLang}</code>, sans variables).
+                      </p>
+                    ) : (
+                      <div className="space-y-1 leading-relaxed">
+                        <p className="text-[11px] font-semibold text-emerald-900 dark:text-emerald-200">
+                          Template Meta : {effectiveMetaTemplateName} ({effectiveMetaTemplateLang})
+                        </p>
+                        <p className="text-[11px]">
+                          Variables transmises : <strong>{whatsappPreviewApt.patientName}</strong> ·{' '}
+                          <strong>{formatDateFR(whatsappPreviewApt.date)}</strong> ·{' '}
+                          <strong>{whatsappPreviewApt.startTime}</strong> ·{' '}
+                          <strong>{whatsappPreviewApt.actType}</strong>
+                        </p>
+                      </div>
+                    )
+                  ) : (
+                    <p className="whitespace-pre-wrap break-words leading-relaxed">
+                      {whatsappPreviewText.trim() || '(Saisissez un message ci-dessus)'}
+                    </p>
+                  )}
+                  <p className="text-right font-mono text-[10px] text-slate-500 dark:text-emerald-200/80">
+                    {new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })} ✓✓
+                  </p>
+                </div>
+              </div>
+
+              {whatsappPreviewError && (
+                <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 p-3 space-y-1.5 text-[11px] text-red-800 dark:text-red-200">
+                  <p className="font-semibold">Erreur API WhatsApp :</p>
+                  <p className="leading-relaxed">{whatsappPreviewError}</p>
+                  {fallbackWaHref && (
+                    <a
+                      href={fallbackWaHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-emerald-400 hover:underline"
+                    >
+                      <ExternalLink className="h-3 w-3 shrink-0" />
+                      <span>Ouvrir ce message directement dans WhatsApp (wa.me)</span>
+                    </a>
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap-reverse sm:flex-nowrap items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                {fallbackWaHref ? (
+                  <a
+                    href={fallbackWaHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:text-emerald-700 dark:hover:text-emerald-400 hover:underline"
+                  >
+                    <ExternalLink className="h-3 w-3 shrink-0" />
+                    <span>Lien wa.me de secours</span>
+                  </a>
+                ) : (
+                  <span />
+                )}
+
+                <div className="flex flex-wrap-reverse sm:flex-nowrap gap-2 w-full sm:w-auto">
+                  <button
+                    type="button"
+                    disabled={sendingWhatsappModal}
+                    onClick={() => setWhatsappPreviewApt(null)}
+                    className="w-full sm:w-auto min-h-[42px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60"
+                  >
+                    Annuler
+                  </button>
+                  <button
+                    type="button"
+                    disabled={sendingWhatsappModal || !whatsappPreviewText.trim()}
+                    onClick={() => void handleConfirmSendWhatsAppModal()}
+                    className="w-full sm:w-auto min-h-[42px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
+                  >
+                    <Send className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      {sendingWhatsappModal
+                        ? 'Envoi en cours...'
+                        : isWhatsAppApiConfigured
+                        ? 'Envoyer via WhatsApp API'
+                        : 'Ouvrir dans WhatsApp'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

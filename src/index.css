@@ -7,9 +7,19 @@
   --font-mono: "Montserrat", system-ui, sans-serif;
 }
 
+:root {
+  --sat: env(safe-area-inset-top, 0px);
+  --sab: env(safe-area-inset-bottom, 0px);
+  --sal: env(safe-area-inset-left, 0px);
+  --sar: env(safe-area-inset-right, 0px);
+}
+
 @layer base {
   html {
     font-family: var(--font-sans);
+    width: 100%;
+    min-height: 100%;
+    overflow-x: hidden;
     overflow-x: clip;
     max-width: 100%;
     -webkit-text-size-adjust: 100%;
@@ -21,12 +31,24 @@
 
   body {
     font-family: var(--font-sans);
+    width: 100%;
+    min-height: 100vh;
+    min-height: 100dvh;
+    overflow-x: hidden;
     overflow-x: clip;
     max-width: 100%;
     overscroll-behavior-y: contain;
     -webkit-tap-highlight-color: transparent;
     -webkit-overflow-scrolling: touch;
     @apply bg-[#EDF2F7] text-slate-900 dark:bg-slate-950 dark:text-slate-100 transition-colors duration-200;
+  }
+
+  #root {
+    width: 100%;
+    min-height: 100vh;
+    min-height: 100dvh;
+    display: flex;
+    flex-direction: column;
   }
 
   button,
@@ -48,20 +70,27 @@
   }
 }
 
-.pt-safe {
-  padding-top: env(safe-area-inset-top, 0px);
-}
+@layer utilities {
+  .pt-safe {
+    padding-top: env(safe-area-inset-top, 0px);
+  }
 
-.pb-safe {
-  padding-bottom: env(safe-area-inset-bottom, 0px);
-}
+  .pb-safe {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
 
-.pl-safe {
-  padding-left: env(safe-area-inset-left, 0px);
-}
+  .pl-safe {
+    padding-left: env(safe-area-inset-left, 0px);
+  }
 
-.pr-safe {
-  padding-right: env(safe-area-inset-right, 0px);
+  .pr-safe {
+    padding-right: env(safe-area-inset-right, 0px);
+  }
+
+  .min-h-screen-safe {
+    min-height: 100vh;
+    min-height: 100dvh;
+  }
 }
 
 .scrollbar-none {

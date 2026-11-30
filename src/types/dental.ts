@@ -40,6 +40,12 @@ export interface SmsReminderSettings {
   enabled: boolean;
   hoursBefore: number;
   template: string;
+  whatsappTemplateMode?: 'text' | 'template';
+  whatsappTemplateName?: string;
+  whatsappTemplateLang?: string;
+  whatsappTemplateNoParams?: boolean;
+  whatsappPhoneNumberId?: string;
+  whatsappGraphVersion?: string;
 }
 
 export interface ClinicSettings {
@@ -491,7 +497,8 @@ export interface Recall {
   dueDate: string;
   channel: 'WhatsApp' | 'SMS' | 'Appel';
   status: 'À faire' | 'En retard' | 'Envoyé' | 'RDV pris';
-  deliveryStatus: 'Non envoyé' | 'Délivré' | 'Lu' | 'Échec';
+  deliveryStatus: 'Non envoyé' | 'Envoyé' | 'Délivré' | 'Lu' | 'Échec';
+  providerMessageId?: string;
   lastSentAt?: string;
   notes?: string;
   createdBy: string;

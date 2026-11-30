@@ -141,7 +141,7 @@ export const LoginScreen: React.FC = () => {
     : '';
 
   return (
-    <div className="min-h-dvh pt-safe pb-safe bg-[#EDF2F7] dark:bg-slate-950 flex flex-col justify-between p-4 sm:p-6 transition-colors duration-200">
+    <div className="min-h-screen-safe bg-[#EDF2F7] dark:bg-slate-950 flex flex-col justify-between px-4 sm:px-6 pt-[max(1rem,env(safe-area-inset-top,0px))] pb-[max(1rem,env(safe-area-inset-bottom,0px))] pl-safe pr-safe transition-colors duration-200">
       <header className="mx-auto flex w-full max-w-5xl items-center justify-between gap-2.5 sm:gap-3">
         <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
           <img
@@ -156,7 +156,7 @@ export const LoginScreen: React.FC = () => {
               Cabinet Dentaire Dr. Sara Bchi
             </span>
             <span className="hidden sm:block text-[11px] font-medium text-slate-500 dark:text-slate-400">
-              Chirurgien - Dentiste · Tél. <span className="font-mono tabular-nums">+212 532 101 351</span>
+              Chirurgien - Dentiste · Tél. <span className="font-mono tabular-nums">+212603710593</span>
             </span>
           </div>
         </div>
@@ -326,6 +326,11 @@ export const LoginScreen: React.FC = () => {
                 {displayedError && (
                   <div className="rounded-xl border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/60 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300 leading-relaxed space-y-2">
                     <p>{displayedError}</p>
+                    {displayedError.includes('Identifiant ou mot de passe incorrect') && (
+                      <p className="text-[11px] text-red-800/90 dark:text-red-200/90 border-t border-red-200/70 dark:border-red-800/70 pt-2">
+                        <strong>Vous utilisez un compte Google (ex. Gmail) ?</strong> Votre mot de passe Gmail ne fonctionne pas ici tant qu’un mot de passe cabinet n’a pas été activé : cliquez sur <strong>« Continuer avec Google »</strong> ci-dessous puis activez votre mot de passe dans <strong>Équipe &amp; Accès</strong> (ou cliquez sur <strong>Mot de passe oublié ?</strong> avec votre email).
+                      </p>
+                    )}
                     {displayedError.includes('console Firebase') && (
                       <a
                         href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/providers`}
@@ -373,6 +378,9 @@ export const LoginScreen: React.FC = () => {
                 >
                   <span>{loadingGoogle ? 'Connexion Google...' : 'Continuer avec Google'}</span>
                 </button>
+                <p className="text-center text-[11px] text-slate-500 dark:text-slate-400">
+                  Accès direct pour le compte Google Titulaire ou un collaborateur invité par email.
+                </p>
 
                 {(displayedError || isEmbeddedIframe) && (
                   <div className="flex flex-col gap-2 pt-1">
@@ -417,7 +425,7 @@ export const LoginScreen: React.FC = () => {
       </main>
 
       <footer className="mx-auto w-full max-w-5xl text-center text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-        Cabinet Dentaire Dr. Sara Bchi · Chirurgien - Dentiste · Lun–Ven 09h–13h / 15h–18h · Sam 09h–13h · Tél. +212 532 101 351
+        Cabinet Dentaire Dr. Sara Bchi · Chirurgien - Dentiste · Lun–Ven 09h–13h / 15h–18h · Sam 09h–13h · Tél. +212603710593
       </footer>
     </div>
   );

@@ -171,6 +171,7 @@ export const DashboardView: React.FC = () => {
     permissions,
     setActiveSection,
     openPatientFile,
+    gatewayCapabilities,
     dispatchRecallNotification,
     saveRecord,
     removeRecord,
@@ -701,7 +702,12 @@ export const DashboardView: React.FC = () => {
     try {
       await dispatchRecallNotification(rec, rec.channel);
       if (rec.channel === 'SMS') {
-        showToast(`Rappel SMS envoyé à ${rec.patientName}.`, 'success');
+        showToast(
+          gatewayCapabilities.smsConfigured
+            ? `Rappel SMS envoyé à ${rec.patientName}.`
+            : `Messages (SMS) ouvert pour ${rec.patientName} et journalisé.`,
+          'success'
+        );
       } else if (rec.channel === 'WhatsApp') {
         showToast(`WhatsApp ouvert pour ${rec.patientName}.`, 'success');
       } else {

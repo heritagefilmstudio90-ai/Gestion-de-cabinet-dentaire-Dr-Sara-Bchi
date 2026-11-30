@@ -62,7 +62,7 @@ interface PatientTimelineProps {
   appointments: Appointment[];
   recalls: Recall[];
   canViewFinancialTotals: boolean;
-  onOpenTab: (tab: 'odontogram' | 'timeline' | 'notes' | 'history' | 'imaging' | 'finance' | 'sms') => void;
+  onOpenTab: (tab: 'odontogram' | 'timeline' | 'notes' | 'history' | 'imaging' | 'finance' | 'sms' | 'messages') => void;
   onPrintMedicalDocument: (doc: MedicalDocument) => void;
   onPrintTreatmentPlan: (plan: TreatmentPlan) => void;
   onSelectImaging: (img: PatientImaging) => void;
@@ -418,12 +418,14 @@ export const PatientTimeline: React.FC<PatientTimelineProps> = ({
         statusTone:
           rec.deliveryStatus === 'Délivré' || rec.deliveryStatus === 'Lu'
             ? 'emerald'
+            : rec.deliveryStatus === 'Envoyé'
+            ? 'sky'
             : rec.deliveryStatus === 'Échec'
             ? 'rose'
             : 'amber',
         detailsText: body ? `« ${body} »` : undefined,
-        actionLabel: 'Voir onglet SMS',
-        onAction: () => onOpenTab('sms'),
+        actionLabel: rec.channel === 'WhatsApp' ? 'Historique des messages' : 'Voir onglet SMS',
+        onAction: () => onOpenTab(rec.channel === 'WhatsApp' ? 'messages' : 'sms'),
       });
     });
 

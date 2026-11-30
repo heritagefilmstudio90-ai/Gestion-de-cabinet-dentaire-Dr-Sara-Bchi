@@ -117,7 +117,7 @@ class ClinicErrorBoundary extends Component<{ children: ReactNode }, ErrorBounda
   render() {
     if (this.state.hasError) {
       return (
-        <div className="min-h-dvh pt-safe pb-safe bg-[#EDF2F7] dark:bg-slate-950 flex items-center justify-center p-4 sm:p-6">
+        <div className="min-h-screen-safe pt-[max(1rem,env(safe-area-inset-top,0px))] pb-[max(1rem,env(safe-area-inset-bottom,0px))] bg-[#EDF2F7] dark:bg-slate-950 flex items-center justify-center p-4 sm:p-6">
           <div className="max-w-md w-full rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4 shadow-sm">
             <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100">Interruption de session clinique</h1>
             <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
@@ -424,13 +424,44 @@ const ClinicShell: React.FC = () => {
         setQuickFilter('all');
       }
     };
+    const handleAndroidBack = (event: Event) => {
+      if (quickAppointmentPatient) {
+        event.preventDefault();
+        setQuickAppointmentPatient(null);
+        return;
+      }
+      if (activityDrawerOpen) {
+        event.preventDefault();
+        setActivityDrawerOpen(false);
+        return;
+      }
+      if (mobileMenuOpen) {
+        event.preventDefault();
+        setMobileMenuOpen(false);
+        return;
+      }
+      if (searchOpen) {
+        event.preventDefault();
+        setSearchOpen(false);
+        setHoveredBookingTooltip(null);
+        setQuickSearch('');
+        setQuickFilter('all');
+        return;
+      }
+      if (modulesMenuOpen) {
+        event.preventDefault();
+        setModulesMenuOpen(false);
+      }
+    };
     document.addEventListener('mousedown', handleOutside);
     document.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('dentaflow:android-back', handleAndroidBack);
     return () => {
       document.removeEventListener('mousedown', handleOutside);
       document.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('dentaflow:android-back', handleAndroidBack);
     };
-  }, []);
+  }, [quickAppointmentPatient, activityDrawerOpen, mobileMenuOpen, searchOpen, modulesMenuOpen]);
 
   const inCarePatientIds = useMemo(() => {
     const ids = new Set<string>();
@@ -662,7 +693,7 @@ const ClinicShell: React.FC = () => {
   const hasCustomOverviewHeader = activeSection === 'dashboard' || activeSection === 'reports';
 
   return (
-    <div className="min-h-dvh bg-[#EDF2F7] dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col transition-colors duration-200">
+    <div className="min-h-screen-safe bg-[#EDF2F7] dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col transition-colors duration-200">
       {/* Mobile Slide-Over Drawer */}
       {mobileMenuOpen && (
         <div
@@ -1362,8 +1393,8 @@ const ClinicShell: React.FC = () => {
       <main
         className={`relative flex-1 pl-safe pr-safe ${printableDoc ? 'no-print' : ''} ${
           isFullscreen
-            ? 'max-w-none p-3 sm:p-4 pb-24 lg:pb-4'
-            : 'max-w-[1440px] p-3.5 sm:p-6 pb-24 lg:pb-6'
+            ? 'max-w-none p-3 sm:p-4 pb-[calc(5.5rem+env(safe-area-inset-bottom,0px))] lg:pb-4'
+            : 'max-w-[1440px] p-3.5 sm:p-6 pb-[calc(5.5rem+env(safe-area-inset-bottom,0px))] lg:pb-6'
         } w-full mx-auto transition-all duration-200`}
         aria-busy={isSectionTransitioning}
       >

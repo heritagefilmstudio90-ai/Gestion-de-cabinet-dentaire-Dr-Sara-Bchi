@@ -11,6 +11,7 @@ export function usePWAInstall() {
   const [isIOS, setIsIOS] = useState(false);
   const [isAndroid, setIsAndroid] = useState(false);
   const [isMac, setIsMac] = useState(false);
+  const [isWindows, setIsWindows] = useState(false);
   const [isInIframe, setIsInIframe] = useState(false);
 
   useEffect(() => {
@@ -26,9 +27,20 @@ export function usePWAInstall() {
       (window.navigator.platform === 'MacIntel' || /macintosh/.test(userAgent)) &&
       window.navigator.maxTouchPoints > 1;
     const iosDetected = /iphone|ipad|ipod/.test(userAgent) || isIPadOS;
+    const androidDetected = /android/.test(userAgent);
+    const macDetected =
+      !iosDetected &&
+      (/macintosh|mac os x/.test(userAgent) || window.navigator.platform === 'MacIntel');
+    const windowsDetected =
+      !iosDetected &&
+      !androidDetected &&
+      (/windows|win32|win64/.test(userAgent) ||
+        window.navigator.platform.toLowerCase().includes('win'));
+
     setIsIOS(iosDetected);
-    setIsAndroid(/android/.test(userAgent));
-    setIsMac(!iosDetected && (/macintosh|mac os x/.test(userAgent) || window.navigator.platform === 'MacIntel'));
+    setIsAndroid(androidDetected);
+    setIsMac(macDetected);
+    setIsWindows(windowsDetected);
 
     try {
       setIsInIframe(window.self !== window.top);
@@ -78,6 +90,7 @@ export function usePWAInstall() {
     isIOS,
     isAndroid,
     isMac,
+    isWindows,
     isInIframe,
     install,
   };

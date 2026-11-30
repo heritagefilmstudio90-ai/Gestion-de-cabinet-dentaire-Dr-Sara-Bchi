@@ -3,6 +3,16 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
+import {
+  captureWebhookRawBody,
+  clearWebhookLogs,
+  getWebhookLogs,
+  verifyWebhookSignature,
+  webhookLoggingMiddleware,
+  webhookParseErrorMiddleware,
+  type WebhookChannel,
+  type WebhookRequest,
+} from './webhookLogger.ts';
 
 dotenv.config();
 
@@ -77,48 +87,142 @@ function getSmsGatewayStatus() {
   };
 }
 
-function getWhatsAppGatewayStatus() {
-  const businessToken = (
+const BOOTSTRAP_ADMIN_EMAIL = 'heritagefilmstudio90@gmail.com';
+
+interface RuntimeWhatsAppConfig {
+  accessToken?: string;
+  phoneNumberId?: string;
+  graphVersion?: string;
+  templateMode?: 'text' | 'template';
+  templateName?: string;
+  templateLang?: string;
+  templateNoParams?: boolean;
+}
+
+const runtimeWhatsAppConfig: RuntimeWhatsAppConfig = {};
+
+function maskSecretToken(token: string): string {
+  const cleaned = token.trim();
+  if (!cleaned) return '';
+  if (cleaned.length <= 8) return '••••••••';
+  return `${cleaned.slice(0, 4)}••••${cleaned.slice(-4)}`;
+}
+
+function isLikelyPhoneNumberInsteadOfMetaId(rawId: string): boolean {
+  const trimmed = (rawId || '').trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('+') || trimmed.startsWith('00')) return true;
+  if (!/^\d+$/.test(trimmed)) return true;
+  if (/^(0[567]\d{8}|212[5-9]\d{8})$/.test(trimmed)) return true;
+  return false;
+}
+
+function resolveEffectiveWhatsAppConfig() {
+  const envToken = (
     process.env.WHATSAPP_BUSINESS_TOKEN ||
     process.env.WHATSAPP_CLOUD_ACCESS_TOKEN ||
     ''
   ).trim();
-  const phoneNumberId = (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
-  const graphVersion = (process.env.WHATSAPP_GRAPH_VERSION || 'v21.0').trim() || 'v21.0';
-  const templateName = (process.env.WHATSAPP_TEMPLATE_NAME || '').trim();
-  const templateLang = (process.env.WHATSAPP_TEMPLATE_LANG || 'fr').trim() || 'fr';
-  const webhookVerifyToken = (process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim();
-  const webhookUrl = (process.env.WHATSAPP_WEBHOOK_URL || '').trim();
+  const runtimeToken = (runtimeWhatsAppConfig.accessToken || '').trim();
+  const accessToken = runtimeToken || envToken;
+  const tokenSource: 'runtime' | 'env' | 'none' = runtimeToken
+    ? 'runtime'
+    : envToken
+    ? 'env'
+    : 'none';
+
+  const envPhoneId = (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
+  const runtimePhoneId = (runtimeWhatsAppConfig.phoneNumberId || '').trim();
+  const phoneNumberId = runtimePhoneId || envPhoneId;
+  const phoneIdSource: 'runtime' | 'env' | 'none' = runtimePhoneId
+    ? 'runtime'
+    : envPhoneId
+    ? 'env'
+    : 'none';
+
+  const graphVersion =
+    (runtimeWhatsAppConfig.graphVersion || process.env.WHATSAPP_GRAPH_VERSION || 'v25.0').trim() ||
+    'v25.0';
+
+  const envTemplateName = (process.env.WHATSAPP_TEMPLATE_NAME || '').trim();
+  const templateName =
+    runtimeWhatsAppConfig.templateName !== undefined
+      ? runtimeWhatsAppConfig.templateName.trim()
+      : envTemplateName;
+
+  const templateLang =
+    (
+      runtimeWhatsAppConfig.templateLang ||
+      process.env.WHATSAPP_TEMPLATE_LANG ||
+      (templateName.toLowerCase() === 'hello_world' ? 'en_US' : 'fr')
+    ).trim() || 'fr';
+
+  const templateNoParams =
+    runtimeWhatsAppConfig.templateNoParams !== undefined
+      ? runtimeWhatsAppConfig.templateNoParams
+      : templateName.toLowerCase() === 'hello_world' ||
+        process.env.WHATSAPP_TEMPLATE_NO_PARAMS === 'true';
+
+  const templateMode: 'text' | 'template' =
+    runtimeWhatsAppConfig.templateMode !== undefined
+      ? runtimeWhatsAppConfig.templateMode
+      : templateName
+      ? 'template'
+      : 'text';
+
+  return {
+    accessToken,
+    tokenSource,
+    maskedToken: accessToken ? maskSecretToken(accessToken) : null,
+    phoneNumberId,
+    phoneIdSource,
+    graphVersion,
+    templateMode,
+    templateName,
+    templateLang,
+    templateNoParams,
+    webhookVerifyToken: (process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim(),
+    webhookUrl: (process.env.WHATSAPP_WEBHOOK_URL || '').trim(),
+  };
+}
+
+function getWhatsAppGatewayStatus() {
+  const cfg = resolveEffectiveWhatsAppConfig();
 
   const envChecklist = {
-    accessToken: Boolean(businessToken),
-    phoneNumberId: Boolean(phoneNumberId),
-    templateName: Boolean(templateName),
-    webhookVerifyToken: Boolean(webhookVerifyToken),
-    webhookUrl: Boolean(webhookUrl),
+    accessToken: Boolean(cfg.accessToken),
+    phoneNumberId: Boolean(cfg.phoneNumberId),
+    templateName: Boolean(cfg.templateName),
+    webhookVerifyToken: Boolean(cfg.webhookVerifyToken),
+    webhookUrl: Boolean(cfg.webhookUrl),
   };
 
-  if (businessToken && phoneNumberId) {
+  if (cfg.accessToken && cfg.phoneNumberId) {
     const maskedId =
-      phoneNumberId.length > 6
-        ? `${phoneNumberId.slice(0, 3)}••••${phoneNumberId.slice(-3)}`
-        : phoneNumberId;
+      cfg.phoneNumberId.length > 6
+        ? `${cfg.phoneNumberId.slice(0, 3)}••••${cfg.phoneNumberId.slice(-3)}`
+        : cfg.phoneNumberId;
     return {
       configured: true,
       provider: 'whatsapp_cloud_api' as const,
       senderLabel: `Meta WhatsApp Cloud API (ID ${maskedId})`,
-      graphVersion,
-      templateMode: Boolean(templateName),
-      templateName: templateName || null,
-      templateLang,
+      graphVersion: cfg.graphVersion,
+      templateMode: cfg.templateMode === 'template' && Boolean(cfg.templateName),
+      templateName: cfg.templateName || null,
+      templateLang: cfg.templateLang,
+      templateNoParams: cfg.templateNoParams,
+      phoneNumberId: cfg.phoneNumberId,
+      maskedToken: cfg.maskedToken,
+      tokenSource: cfg.tokenSource,
+      phoneIdSource: cfg.phoneIdSource,
       envChecklist,
     };
   }
 
-  if (webhookUrl) {
+  if (cfg.webhookUrl) {
     let hostLabel = 'Webhook WhatsApp HTTPS';
     try {
-      hostLabel = new URL(webhookUrl).hostname;
+      hostLabel = new URL(cfg.webhookUrl).hostname;
     } catch {
       // Keep fallback label
     }
@@ -126,10 +230,15 @@ function getWhatsAppGatewayStatus() {
       configured: true,
       provider: 'webhook' as const,
       senderLabel: `Passerelle WhatsApp (${hostLabel})`,
-      graphVersion,
+      graphVersion: cfg.graphVersion,
       templateMode: false,
-      templateName: null,
-      templateLang,
+      templateName: cfg.templateName || null,
+      templateLang: cfg.templateLang,
+      templateNoParams: cfg.templateNoParams,
+      phoneNumberId: cfg.phoneNumberId || null,
+      maskedToken: cfg.maskedToken,
+      tokenSource: cfg.tokenSource,
+      phoneIdSource: cfg.phoneIdSource,
       envChecklist,
     };
   }
@@ -137,11 +246,17 @@ function getWhatsAppGatewayStatus() {
   return {
     configured: false,
     provider: 'fallback_link' as const,
-    senderLabel: 'Lien direct WhatsApp Business (configurez WHATSAPP_BUSINESS_TOKEN dans Secrets)',
-    graphVersion,
-    templateMode: false,
-    templateName: templateName || null,
-    templateLang,
+    senderLabel:
+      'Lien direct WhatsApp Business (configurez votre jeton & Phone ID dans Paramètres → Messagerie)',
+    graphVersion: cfg.graphVersion,
+    templateMode: cfg.templateMode === 'template' && Boolean(cfg.templateName),
+    templateName: cfg.templateName || null,
+    templateLang: cfg.templateLang,
+    templateNoParams: cfg.templateNoParams,
+    phoneNumberId: cfg.phoneNumberId || null,
+    maskedToken: cfg.maskedToken,
+    tokenSource: cfg.tokenSource,
+    phoneIdSource: cfg.phoneIdSource,
     envChecklist,
   };
 }
@@ -185,6 +300,205 @@ async function verifyFirebaseBearerToken(authHeader?: string): Promise<{
   }
 }
 
+async function verifyClinicSettingsWriter(authHeader?: string): Promise<{
+  uid: string;
+  email?: string;
+  role: string;
+} | null> {
+  const authUser = await verifyFirebaseBearerToken(authHeader);
+  if (!authUser) return null;
+
+  const idToken = authHeader!.slice('Bearer '.length).trim();
+  if (!firebaseConfig.projectId) {
+    return (authUser.email || '').toLowerCase() === BOOTSTRAP_ADMIN_EMAIL
+      ? { uid: authUser.uid, email: authUser.email, role: 'titulaire' }
+      : null;
+  }
+
+  try {
+    const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
+    const staffUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      firebaseConfig.projectId
+    )}/databases/${encodeURIComponent(dbId)}/documents/staff/${encodeURIComponent(authUser.uid)}`;
+    const resp = await fetch(staffUrl, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${idToken}` },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (resp.ok) {
+      const docJson = (await resp.json()) as {
+        fields?: {
+          role?: { stringValue?: string };
+          active?: { booleanValue?: boolean };
+        };
+      };
+      const role = docJson.fields?.role?.stringValue || '';
+      const active = docJson.fields?.active?.booleanValue === true;
+      if (active && role === 'titulaire') {
+        return { uid: authUser.uid, email: authUser.email, role };
+      }
+      return null;
+    }
+  } catch {
+    // Fall back to bootstrap admin check only when verified email matches
+  }
+
+  if (authUser.emailVerified && (authUser.email || '').toLowerCase() === BOOTSTRAP_ADMIN_EMAIL) {
+    return { uid: authUser.uid, email: authUser.email, role: 'titulaire' };
+  }
+  return null;
+}
+
+async function verifyClinicStaffReader(authHeader?: string): Promise<{
+  uid: string;
+  email?: string;
+  role: string;
+} | null> {
+  const authUser = await verifyFirebaseBearerToken(authHeader);
+  if (!authUser) return null;
+
+  const idToken = authHeader!.slice('Bearer '.length).trim();
+  if (!firebaseConfig.projectId) {
+    return (authUser.email || '').toLowerCase() === BOOTSTRAP_ADMIN_EMAIL
+      ? { uid: authUser.uid, email: authUser.email, role: 'titulaire' }
+      : null;
+  }
+
+  try {
+    const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
+    const staffUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      firebaseConfig.projectId
+    )}/databases/${encodeURIComponent(dbId)}/documents/staff/${encodeURIComponent(authUser.uid)}`;
+    const resp = await fetch(staffUrl, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${idToken}` },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (resp.ok) {
+      const docJson = (await resp.json()) as {
+        fields?: {
+          role?: { stringValue?: string };
+          active?: { booleanValue?: boolean };
+        };
+      };
+      const role = docJson.fields?.role?.stringValue || '';
+      const active = docJson.fields?.active?.booleanValue === true;
+      if (
+        active &&
+        (role === 'titulaire' || role === 'collaborateur' || role === 'secretaire' || role === 'assistant')
+      ) {
+        return { uid: authUser.uid, email: authUser.email, role };
+      }
+      return null;
+    }
+  } catch {
+    // Fall back to bootstrap admin check only when verified email matches
+  }
+
+  if (authUser.emailVerified && (authUser.email || '').toLowerCase() === BOOTSTRAP_ADMIN_EMAIL) {
+    return { uid: authUser.uid, email: authUser.email, role: 'titulaire' };
+  }
+  return null;
+}
+
+type WhatsAppDeliveryState = 'sent' | 'delivered' | 'read' | 'failed';
+
+interface WhatsAppMessageStatusRecord {
+  wamid: string;
+  status: WhatsAppDeliveryState;
+  recipientId?: string;
+  updatedAt: string;
+  sentAt?: string;
+  deliveredAt?: string;
+  readAt?: string;
+  failedAt?: string;
+  errorCode?: string;
+  errorMessage?: string;
+  source: 'api_send' | 'meta_webhook';
+}
+
+const MAX_WHATSAPP_STATUS_RECORDS = 2000;
+const whatsappMessageStatuses = new Map<string, WhatsAppMessageStatusRecord>();
+const whatsappWebhookTelemetry = {
+  lastCallbackAt: null as string | null,
+  totalStatusCallbacks: 0,
+};
+
+const WHATSAPP_STATUS_RANK: Record<WhatsAppDeliveryState, number> = {
+  sent: 1,
+  delivered: 2,
+  read: 3,
+  failed: 4,
+};
+
+function mapMetaTimestampToIso(rawTs: unknown): string {
+  if (typeof rawTs === 'string' && /^\d{9,13}$/.test(rawTs.trim())) {
+    const num = Number(rawTs.trim());
+    const ms = rawTs.trim().length <= 10 ? num * 1000 : num;
+    const d = new Date(ms);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
+  if (typeof rawTs === 'number' && Number.isFinite(rawTs)) {
+    const ms = rawTs < 1e12 ? rawTs * 1000 : rawTs;
+    const d = new Date(ms);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
+  return new Date().toISOString();
+}
+
+function recordWhatsAppMessageStatus(
+  rawWamid: string,
+  nextState: WhatsAppDeliveryState,
+  opts?: {
+    recipientId?: string;
+    timestampIso?: string;
+    errorCode?: string;
+    errorMessage?: string;
+    source?: 'api_send' | 'meta_webhook';
+  }
+): void {
+  const wamid = rawWamid.trim().slice(0, 140);
+  if (!wamid) return;
+  const nowIso = opts?.timestampIso || new Date().toISOString();
+  const existing = whatsappMessageStatuses.get(wamid);
+  const currentRank = existing ? WHATSAPP_STATUS_RANK[existing.status] : 0;
+  const incomingRank = WHATSAPP_STATUS_RANK[nextState];
+
+  // Ne pas rétrograder un message déjà Délivré/Lu si un callback "sent" arrive en retard
+  const effectiveStatus: WhatsAppDeliveryState =
+    existing && existing.status === 'read' && (nextState === 'sent' || nextState === 'delivered')
+      ? 'read'
+      : existing && existing.status === 'delivered' && nextState === 'sent'
+      ? 'delivered'
+      : incomingRank >= currentRank
+      ? nextState
+      : existing?.status || nextState;
+
+  const updated: WhatsAppMessageStatusRecord = {
+    wamid,
+    status: effectiveStatus,
+    recipientId: opts?.recipientId || existing?.recipientId,
+    updatedAt: nowIso,
+    sentAt: nextState === 'sent' ? nowIso : existing?.sentAt,
+    deliveredAt: nextState === 'delivered' ? nowIso : existing?.deliveredAt,
+    readAt: nextState === 'read' ? nowIso : existing?.readAt,
+    failedAt: nextState === 'failed' ? nowIso : existing?.failedAt,
+    errorCode: opts?.errorCode || existing?.errorCode,
+    errorMessage: opts?.errorMessage || existing?.errorMessage,
+    source: opts?.source || existing?.source || 'meta_webhook',
+  };
+
+  if (whatsappMessageStatuses.has(wamid)) {
+    whatsappMessageStatuses.delete(wamid);
+  }
+  whatsappMessageStatuses.set(wamid, updated);
+  while (whatsappMessageStatuses.size > MAX_WHATSAPP_STATUS_RECORDS) {
+    const oldestKey = whatsappMessageStatuses.keys().next().value;
+    if (!oldestKey) break;
+    whatsappMessageStatuses.delete(oldestKey);
+  }
+}
+
 function normalizePhoneForSms(rawPhone: string): string {
   const trimmed = rawPhone.trim().replace(/[\s().-]/g, '');
   if (trimmed.startsWith('00')) {
@@ -192,6 +506,9 @@ function normalizePhoneForSms(rawPhone: string): string {
   }
   if (/^0[567]\d{8}$/.test(trimmed)) {
     return `+212${trimmed.slice(1)}`;
+  }
+  if (/^212[5-9]\d{8}$/.test(trimmed)) {
+    return `+${trimmed}`;
   }
   return trimmed;
 }
@@ -218,7 +535,6 @@ async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
 
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '512kb' }));
 
   const allowedNativeOrigins = new Set<string>([
     'tauri://localhost',
@@ -240,6 +556,18 @@ async function startServer() {
   if (appUrlOrigin) {
     allowedNativeOrigins.add(appUrlOrigin);
   }
+  if (appUrlOrigin.includes('://ais-dev-')) {
+    allowedNativeOrigins.add(appUrlOrigin.replace('://ais-dev-', '://ais-pre-'));
+  }
+
+  const publicWebhookPaths = new Set<string>([
+    '/api/whatsapp/webhook',
+    '/api/whatsapp/webhook/',
+    '/api/sms/webhook',
+    '/api/sms/webhook/',
+    '/api/twilio/webhook',
+    '/api/twilio/webhook/',
+  ]);
 
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -252,10 +580,27 @@ async function startServer() {
 
     if (req.path.startsWith('/api/')) {
       const origin = req.headers.origin;
-      if (origin && allowedNativeOrigins.has(origin)) {
+      const requestHostOrigin = req.headers.host ? `https://${req.headers.host}` : '';
+      const requestHttpHostOrigin = req.headers.host ? `http://${req.headers.host}` : '';
+
+      if (publicWebhookPaths.has(req.path)) {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, Authorization, X-Hub-Signature-256, X-Twilio-Signature'
+        );
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+        res.setHeader('Cache-Control', 'no-store');
+      } else if (
+        origin &&
+        (allowedNativeOrigins.has(origin) ||
+          origin === requestHostOrigin ||
+          origin === requestHttpHostOrigin)
+      ) {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');
-        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
         res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
       }
       if (req.method === 'OPTIONS') {
@@ -265,6 +610,25 @@ async function startServer() {
     }
     next();
   });
+
+  app.use(webhookLoggingMiddleware);
+
+  const webhookRoutes = ['/api/whatsapp/webhook', '/api/sms/webhook', '/api/twilio/webhook'];
+  app.use(
+    webhookRoutes,
+    express.json({ limit: '512kb', verify: captureWebhookRawBody }),
+    express.urlencoded({ extended: false, limit: '256kb', verify: captureWebhookRawBody }),
+    express.text({
+      type: ['text/*', 'application/xml', 'text/xml'],
+      limit: '256kb',
+      verify: captureWebhookRawBody,
+    }),
+    webhookParseErrorMiddleware
+  );
+
+  app.use(express.json({ limit: '512kb' }));
+  app.use(express.urlencoded({ extended: false, limit: '256kb' }));
+  app.use(webhookParseErrorMiddleware);
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -281,6 +645,17 @@ async function startServer() {
     });
   });
 
+  function isAuthProxyRedirect(status: number, location: string | null): boolean {
+    if (status < 300 || status >= 400) return false;
+    const normalized = (location || '').toLowerCase();
+    return (
+      normalized.includes('__cookie_check') ||
+      normalized.includes('accounts.google.com') ||
+      normalized.includes('servicelogin') ||
+      normalized.includes('/signin')
+    );
+  }
+
   app.get('/api/deployment-status', async (_req, res) => {
     const currentUrl = (process.env.APP_URL || '').trim();
     const sharedUrl = currentUrl.includes('://ais-dev-')
@@ -293,32 +668,40 @@ async function startServer() {
         sharedUrl: '',
         isSharedLive: false,
         sharedHttpStatus: null,
+        redirectedToAuth: false,
+        redirectLocation: null,
       });
       return;
     }
 
-    if (!currentUrl.includes('://ais-dev-')) {
+    if (!currentUrl.includes('://ais-dev-') && !currentUrl.includes('://ais-pre-')) {
       res.json({
         currentUrl,
         sharedUrl,
         isSharedLive: true,
         sharedHttpStatus: 200,
+        redirectedToAuth: false,
+        redirectLocation: null,
       });
       return;
     }
 
     try {
-      const checkResp = await fetch(sharedUrl, {
-        method: 'HEAD',
+      const checkResp = await fetch(`${sharedUrl.replace(/\/+$/, '')}/api/health`, {
+        method: 'GET',
         redirect: 'manual',
         signal: AbortSignal.timeout(3500),
       });
-      const isLive = checkResp.status >= 200 && checkResp.status < 400;
+      const redirectLocation = checkResp.headers.get('location') || null;
+      const redirectedToAuth = isAuthProxyRedirect(checkResp.status, redirectLocation);
+      const isLive = !redirectedToAuth && checkResp.status >= 200 && checkResp.status < 300;
       res.json({
         currentUrl,
         sharedUrl,
         isSharedLive: isLive,
         sharedHttpStatus: checkResp.status,
+        redirectedToAuth,
+        redirectLocation,
       });
     } catch {
       res.json({
@@ -326,6 +709,8 @@ async function startServer() {
         sharedUrl,
         isSharedLive: false,
         sharedHttpStatus: null,
+        redirectedToAuth: false,
+        redirectLocation: null,
       });
     }
   });
@@ -494,19 +879,161 @@ async function startServer() {
       }
     }
 
+    const smsUri = safeMessage
+      ? `sms:${normalizedTo}?body=${encodeURIComponent(safeMessage)}`
+      : `sms:${normalizedTo}`;
+
     res.json({
       ok: true,
       delivered: false,
       mode: 'simulation',
       reason: 'PASSERELLE_NON_CONFIGURÉE',
       to: normalizedTo,
+      smsUri,
       detail:
-        'Passerelle SMS opérateur non configurée côté serveur (TWILIO_* ou SMS_WEBHOOK_URL). Le rappel a été journalisé en mode test.',
+        'Passerelle SMS opérateur non configurée côté serveur (TWILIO_*). Le lien natif Messages (sms:) est prêt pour vos tests et le rappel a été journalisé.',
     });
   });
 
   app.get('/api/whatsapp/status', (_req, res) => {
     res.json(getWhatsAppGatewayStatus());
+  });
+
+  app.get('/api/whatsapp/config', async (req, res) => {
+    const writer = await verifyClinicSettingsWriter(req.headers.authorization);
+    if (!writer) {
+      res.status(403).json({
+        ok: false,
+        error: 'Accès réservé au Praticien Titulaire authentifié.',
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      status: getWhatsAppGatewayStatus(),
+    });
+  });
+
+  app.post('/api/whatsapp/config', async (req, res) => {
+    const writer = await verifyClinicSettingsWriter(req.headers.authorization);
+    if (!writer) {
+      res.status(403).json({
+        ok: false,
+        error: 'Accès réservé au Praticien Titulaire authentifié.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      accessToken?: unknown;
+      phoneNumberId?: unknown;
+      graphVersion?: unknown;
+      templateMode?: unknown;
+      templateName?: unknown;
+      templateLang?: unknown;
+      templateNoParams?: unknown;
+    };
+
+    if (typeof body.accessToken === 'string') {
+      const cleanedToken = body.accessToken.trim().replace(/\s+/g, '');
+      if (cleanedToken.length > 0) {
+        if (cleanedToken.length < 20 || cleanedToken.length > 1024) {
+          res.status(400).json({
+            ok: false,
+            error: "Le jeton d'accès Meta/WhatsApp semble incomplet ou invalide.",
+          });
+          return;
+        }
+        runtimeWhatsAppConfig.accessToken = cleanedToken;
+      }
+    }
+
+    if (typeof body.phoneNumberId === 'string') {
+      const cleanedPhoneId = body.phoneNumberId.trim();
+      if (cleanedPhoneId.length > 0) {
+        if (isLikelyPhoneNumberInsteadOfMetaId(cleanedPhoneId)) {
+          res.status(400).json({
+            ok: false,
+            error:
+              "Le Phone Number ID Meta doit contenir uniquement les chiffres de l'identifiant technique (ex. 582910384726195 dans Meta Developers → API Setup), et non votre numéro de téléphone (+212... ou 06...).",
+          });
+          return;
+        }
+        runtimeWhatsAppConfig.phoneNumberId = cleanedPhoneId;
+      } else {
+        delete runtimeWhatsAppConfig.phoneNumberId;
+      }
+    }
+
+    if (typeof body.graphVersion === 'string') {
+      const cleanedVersion = body.graphVersion.trim();
+      if (cleanedVersion) {
+        if (!/^v\d+\.\d+$/.test(cleanedVersion)) {
+          res.status(400).json({
+            ok: false,
+            error: 'Format de version Graph API invalide (exemple attendu : v25.0).',
+          });
+          return;
+        }
+        runtimeWhatsAppConfig.graphVersion = cleanedVersion;
+      }
+    }
+
+    if (body.templateMode === 'text' || body.templateMode === 'template') {
+      runtimeWhatsAppConfig.templateMode = body.templateMode;
+    }
+
+    if (typeof body.templateName === 'string') {
+      const cleanedTpl = body.templateName.trim().slice(0, 120);
+      if (cleanedTpl && !/^[a-z0-9_.-]+$/i.test(cleanedTpl)) {
+        res.status(400).json({
+          ok: false,
+          error:
+            'Nom de template Meta invalide (utilisez uniquement lettres, chiffres et underscores, ex. hello_world).',
+        });
+        return;
+      }
+      runtimeWhatsAppConfig.templateName = cleanedTpl;
+    }
+
+    if (typeof body.templateLang === 'string') {
+      const cleanedLang = body.templateLang.trim().slice(0, 20);
+      if (cleanedLang) {
+        runtimeWhatsAppConfig.templateLang = cleanedLang;
+      }
+    }
+
+    if (typeof body.templateNoParams === 'boolean') {
+      runtimeWhatsAppConfig.templateNoParams = body.templateNoParams;
+    }
+
+    res.json({
+      ok: true,
+      status: getWhatsAppGatewayStatus(),
+    });
+  });
+
+  app.delete('/api/whatsapp/config', async (req, res) => {
+    const writer = await verifyClinicSettingsWriter(req.headers.authorization);
+    if (!writer) {
+      res.status(403).json({
+        ok: false,
+        error: 'Accès réservé au Praticien Titulaire authentifié.',
+      });
+      return;
+    }
+    delete runtimeWhatsAppConfig.accessToken;
+    delete runtimeWhatsAppConfig.phoneNumberId;
+    delete runtimeWhatsAppConfig.graphVersion;
+    delete runtimeWhatsAppConfig.templateMode;
+    delete runtimeWhatsAppConfig.templateName;
+    delete runtimeWhatsAppConfig.templateLang;
+    delete runtimeWhatsAppConfig.templateNoParams;
+
+    res.json({
+      ok: true,
+      status: getWhatsAppGatewayStatus(),
+    });
   });
 
   app.post('/api/whatsapp/send', async (req, res) => {
@@ -529,6 +1056,10 @@ async function startServer() {
       appointmentTime?: unknown;
       actType?: unknown;
       clinicName?: unknown;
+      templateMode?: unknown;
+      templateName?: unknown;
+      templateLang?: unknown;
+      templateNoParams?: unknown;
     };
 
     const rawTo = typeof body.to === 'string' ? body.to.trim() : '';
@@ -547,17 +1078,40 @@ async function startServer() {
     const safeMessage = rawMessage.slice(0, 1000);
     const waUrl = `https://wa.me/${waDigits}?text=${encodeURIComponent(safeMessage)}`;
     const status = getWhatsAppGatewayStatus();
+    const cfg = resolveEffectiveWhatsAppConfig();
 
     if (status.provider === 'whatsapp_cloud_api') {
+      if (isLikelyPhoneNumberInsteadOfMetaId(cfg.phoneNumberId)) {
+        res.status(400).json({
+          ok: false,
+          delivered: false,
+          mode: 'whatsapp_cloud_api',
+          waUrl,
+          error: `Le Phone Number ID configuré (« ${cfg.phoneNumberId} ») ressemble à un numéro de téléphone. Dans Paramètres → Messagerie (ou Secrets), indiquez l'ID numérique technique (~15 chiffres) affiché sous votre numéro dans Meta Developers → API Setup.`,
+        });
+        return;
+      }
+
       try {
-        const businessToken = (
-          process.env.WHATSAPP_BUSINESS_TOKEN ||
-          process.env.WHATSAPP_CLOUD_ACCESS_TOKEN ||
-          ''
-        ).trim();
-        const phoneNumberId = (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
-        const templateName = (process.env.WHATSAPP_TEMPLATE_NAME || '').trim();
-        const templateLang = (process.env.WHATSAPP_TEMPLATE_LANG || 'fr').trim() || 'fr';
+        const businessToken = cfg.accessToken;
+        const phoneNumberId = cfg.phoneNumberId;
+
+        const requestedMode =
+          body.templateMode === 'text' || body.templateMode === 'template'
+            ? body.templateMode
+            : cfg.templateMode;
+        const requestedTemplateName =
+          typeof body.templateName === 'string' && body.templateName.trim()
+            ? body.templateName.trim()
+            : cfg.templateName;
+        const useTemplatePayload =
+          requestedMode === 'template' && Boolean(requestedTemplateName);
+
+        const templateName = requestedTemplateName;
+        const templateLang =
+          typeof body.templateLang === 'string' && body.templateLang.trim()
+            ? body.templateLang.trim()
+            : cfg.templateLang;
 
         const safePatientName =
           typeof body.patientName === 'string' && body.patientName.trim()
@@ -577,14 +1131,15 @@ async function startServer() {
             : 'Consultation';
 
         const noParamsTemplate =
-          templateName.toLowerCase() === 'hello_world' ||
-          process.env.WHATSAPP_TEMPLATE_NO_PARAMS === 'true';
+          typeof body.templateNoParams === 'boolean'
+            ? body.templateNoParams
+            : templateName.toLowerCase() === 'hello_world' || cfg.templateNoParams;
         const effectiveLang =
-          templateName.toLowerCase() === 'hello_world' && !process.env.WHATSAPP_TEMPLATE_LANG
+          templateName.toLowerCase() === 'hello_world' && !body.templateLang
             ? 'en_US'
             : templateLang;
 
-        const graphPayload = templateName
+        const graphPayload = useTemplatePayload
           ? {
               messaging_product: 'whatsapp',
               recipient_type: 'individual',
@@ -623,7 +1178,7 @@ async function startServer() {
             };
 
         const metaRes = await fetch(
-          `https://graph.facebook.com/${encodeURIComponent(status.graphVersion)}/${encodeURIComponent(phoneNumberId)}/messages`,
+          `https://graph.facebook.com/${encodeURIComponent(cfg.graphVersion)}/${encodeURIComponent(phoneNumberId)}/messages`,
           {
             method: 'POST',
             headers: {
@@ -653,11 +1208,20 @@ async function startServer() {
           return;
         }
 
+        const providerId = metaJson.messages?.[0]?.id || null;
+        if (providerId) {
+          recordWhatsAppMessageStatus(providerId, 'sent', {
+            recipientId: waDigits,
+            timestampIso: new Date().toISOString(),
+            source: 'api_send',
+          });
+        }
+
         res.json({
           ok: true,
           delivered: true,
           mode: 'whatsapp_cloud_api',
-          providerId: metaJson.messages?.[0]?.id || null,
+          providerId,
           to: `+${waDigits}`,
           waUrl,
         });
@@ -782,20 +1346,429 @@ async function startServer() {
     }
 
     if (mode === 'subscribe' && verifyToken && token === verifyToken && typeof challenge === 'string') {
-      res.status(200).send(challenge);
+      res.status(200).type('text/plain').send(challenge);
       return;
     }
 
+    res.locals.webhookDiagnosticHint = verifyToken
+      ? 'Validation Meta refusée : hub.verify_token différent de WHATSAPP_WEBHOOK_VERIFY_TOKEN.'
+      : 'WHATSAPP_WEBHOOK_VERIFY_TOKEN non configuré dans les Secrets serveur.';
     res.status(403).json({
       ok: false,
-      error: verifyToken
-        ? 'Validation Meta refusée : hub.verify_token différent de WHATSAPP_WEBHOOK_VERIFY_TOKEN.'
-        : 'WHATSAPP_WEBHOOK_VERIFY_TOKEN non configuré dans les Secrets serveur.',
+      error: String(res.locals.webhookDiagnosticHint),
     });
   });
 
-  app.post('/api/whatsapp/webhook', (_req, res) => {
-    res.sendStatus(200);
+  app.post('/api/whatsapp/webhook', (req, res) => {
+    const eventId = `wa-${Date.now()}`;
+    const appSecretConfigured = Boolean(
+      (process.env.WHATSAPP_APP_SECRET || process.env.META_APP_SECRET || '').trim()
+    );
+    const sigReport = verifyWebhookSignature(req as WebhookRequest, 'whatsapp');
+
+    if (appSecretConfigured && sigReport.status !== 'valid') {
+      res.locals.webhookDiagnosticHint =
+        'Signature X-Hub-Signature-256 invalide ou absente : mise à jour de statut ignorée.';
+      res.status(403).json({
+        ok: false,
+        received: false,
+        channel: 'whatsapp',
+        eventId,
+        error: 'Signature Meta Webhook invalide.',
+      });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      entry?: Array<{
+        changes?: Array<{
+          value?: {
+            statuses?: Array<{
+              id?: unknown;
+              status?: unknown;
+              timestamp?: unknown;
+              recipient_id?: unknown;
+              errors?: Array<{ code?: unknown; title?: unknown; message?: unknown }>;
+            }>;
+          };
+        }>;
+      }>;
+    };
+
+    let processedStatuses = 0;
+    const entries = Array.isArray(body.entry) ? body.entry : [];
+    for (const entry of entries) {
+      const changes = Array.isArray(entry?.changes) ? entry.changes : [];
+      for (const change of changes) {
+        const statuses = Array.isArray(change?.value?.statuses) ? change.value.statuses : [];
+        for (const item of statuses) {
+          const wamid = typeof item?.id === 'string' ? item.id.trim() : '';
+          const rawStatus = typeof item?.status === 'string' ? item.status.trim().toLowerCase() : '';
+          if (
+            !wamid ||
+            (rawStatus !== 'sent' &&
+              rawStatus !== 'delivered' &&
+              rawStatus !== 'read' &&
+              rawStatus !== 'failed')
+          ) {
+            continue;
+          }
+          const firstErr = Array.isArray(item.errors) ? item.errors[0] : undefined;
+          const errorCode =
+            firstErr?.code !== undefined ? String(firstErr.code).slice(0, 40) : undefined;
+          const errorMessage =
+            typeof firstErr?.title === 'string'
+              ? firstErr.title.slice(0, 200)
+              : typeof firstErr?.message === 'string'
+              ? firstErr.message.slice(0, 200)
+              : undefined;
+          recordWhatsAppMessageStatus(wamid, rawStatus, {
+            recipientId: typeof item.recipient_id === 'string' ? item.recipient_id.slice(0, 40) : undefined,
+            timestampIso: mapMetaTimestampToIso(item.timestamp),
+            errorCode,
+            errorMessage,
+            source: 'meta_webhook',
+          });
+          processedStatuses += 1;
+        }
+      }
+    }
+
+    if (processedStatuses > 0) {
+      whatsappWebhookTelemetry.lastCallbackAt = new Date().toISOString();
+      whatsappWebhookTelemetry.totalStatusCallbacks += processedStatuses;
+    }
+
+    res.status(200).json({
+      ok: true,
+      received: true,
+      channel: 'whatsapp',
+      eventId,
+      processedStatuses,
+    });
+  });
+
+  app.get('/api/whatsapp/message-statuses', async (req, res) => {
+    const staffUser = await verifyClinicStaffReader(req.headers.authorization);
+    if (!staffUser) {
+      res.status(403).json({
+        ok: false,
+        error: 'Accès réservé au personnel actif du cabinet.',
+      });
+      return;
+    }
+
+    const rawIds = typeof req.query.ids === 'string' ? req.query.ids : '';
+    const requestedIds = rawIds
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && s.length <= 140)
+      .slice(0, 100);
+
+    const statuses: Record<string, WhatsAppMessageStatusRecord> = {};
+    for (const id of requestedIds) {
+      const record = whatsappMessageStatuses.get(id);
+      if (record) {
+        statuses[id] = record;
+      }
+    }
+
+    const verifyTokenConfigured = Boolean((process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim());
+    const appSecretConfigured = Boolean(
+      (process.env.WHATSAPP_APP_SECRET || process.env.META_APP_SECRET || '').trim()
+    );
+    const hasMetaVerifyLog = getWebhookLogs('whatsapp').some(
+      (entry) =>
+        entry.eventType === 'meta_verify_challenge_ok' ||
+        entry.eventType === 'delivery_status' ||
+        entry.eventType === 'inbound_message'
+    );
+
+    res.json({
+      ok: true,
+      webhookStatus: {
+        webhookConfigured:
+          verifyTokenConfigured ||
+          whatsappWebhookTelemetry.totalStatusCallbacks > 0 ||
+          hasMetaVerifyLog,
+        verifyTokenConfigured,
+        appSecretConfigured,
+        lastWebhookAt: whatsappWebhookTelemetry.lastCallbackAt,
+        totalStatusCallbacks: whatsappWebhookTelemetry.totalStatusCallbacks,
+      },
+      statuses,
+    });
+  });
+
+  const handleSmsOrTwilioGetWebhook = (_req: express.Request, res: express.Response) => {
+    res.status(200).json({
+      ok: true,
+      service: 'Twilio SMS Status & Inbound Webhook',
+      endpoints: ['/api/sms/webhook', '/api/twilio/webhook'],
+      acceptedContentTypes: ['application/x-www-form-urlencoded', 'application/json'],
+    });
+  };
+
+  const handleSmsOrTwilioPostWebhook = (req: express.Request, res: express.Response) => {
+    if (req.is('application/x-www-form-urlencoded') || req.headers.accept?.includes('xml')) {
+      res.status(200).type('text/xml').send('<?xml version="1.0" encoding="UTF-8"?><Response/>');
+      return;
+    }
+    res.status(200).json({
+      ok: true,
+      received: true,
+      channel: req.path.includes('/sms/') ? 'sms' : 'twilio',
+    });
+  };
+
+  app.get('/api/sms/webhook', handleSmsOrTwilioGetWebhook);
+  app.post('/api/sms/webhook', handleSmsOrTwilioPostWebhook);
+  app.get('/api/twilio/webhook', handleSmsOrTwilioGetWebhook);
+  app.post('/api/twilio/webhook', handleSmsOrTwilioPostWebhook);
+
+  app.get('/api/diagnostics/webhooks', async (req, res) => {
+    const authUser = await verifyFirebaseBearerToken(req.headers.authorization);
+    if (!authUser) {
+      res.status(401).json({
+        ok: false,
+        error: 'Authentification Firebase requise pour consulter les diagnostics webhook.',
+      });
+      return;
+    }
+
+    const currentAppUrl = (process.env.APP_URL || '').trim();
+    const sharedPublicUrl = currentAppUrl.includes('://ais-dev-')
+      ? currentAppUrl.replace('://ais-dev-', '://ais-pre-')
+      : currentAppUrl;
+
+    const rawChannel = typeof req.query.channel === 'string' ? req.query.channel.trim() : '';
+    const channelFilter: WebhookChannel | undefined =
+      rawChannel === 'whatsapp' || rawChannel === 'sms' || rawChannel === 'twilio'
+        ? rawChannel
+        : undefined;
+
+    const allLogs = getWebhookLogs();
+    const filteredLogs = channelFilter ? getWebhookLogs(channelFilter) : allLogs;
+
+    res.json({
+      ok: true,
+      serverTime: new Date().toISOString(),
+      currentAppUrl,
+      sharedPublicUrl,
+      verifyTokenConfigured: Boolean((process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim()),
+      signatureSecretsConfigured: {
+        metaAppSecret: Boolean(
+          (process.env.WHATSAPP_APP_SECRET || process.env.META_APP_SECRET || '').trim()
+        ),
+        twilioAuthToken: Boolean((process.env.TWILIO_AUTH_TOKEN || '').trim()),
+      },
+      totalCaptured: allLogs.length,
+      routes: {
+        whatsapp: '/api/whatsapp/webhook',
+        sms: '/api/sms/webhook',
+        twilio: '/api/twilio/webhook',
+      },
+      recentEvents: filteredLogs,
+    });
+  });
+
+  app.delete('/api/diagnostics/webhooks', async (req, res) => {
+    const authUser = await verifyFirebaseBearerToken(req.headers.authorization);
+    if (!authUser) {
+      res.status(401).json({
+        ok: false,
+        error: 'Authentification Firebase requise pour effacer le journal webhook.',
+      });
+      return;
+    }
+
+    const clearedCount = clearWebhookLogs();
+    res.json({
+      ok: true,
+      clearedCount,
+      recentEvents: [],
+    });
+  });
+
+  app.post('/api/diagnostics/test-webhook', async (req, res) => {
+    const authUser = await verifyFirebaseBearerToken(req.headers.authorization);
+    if (!authUser) {
+      res.status(401).json({
+        ok: false,
+        error: 'Authentification Firebase requise pour tester le webhook.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      targetUrl?: unknown;
+      channel?: unknown;
+      mode?: unknown;
+      verifyTokenOverride?: unknown;
+    };
+
+    const channel =
+      body.channel === 'twilio' ? 'twilio' : body.channel === 'sms' ? 'sms' : 'whatsapp';
+    const mode = body.mode === 'get_challenge' ? 'get_challenge' : 'post_sample';
+    const rawTarget = typeof body.targetUrl === 'string' ? body.targetUrl.trim() : '';
+    const verifyOverride =
+      typeof body.verifyTokenOverride === 'string' ? body.verifyTokenOverride.trim() : '';
+
+    const defaultPath =
+      channel === 'sms'
+        ? '/api/sms/webhook'
+        : channel === 'twilio'
+        ? '/api/twilio/webhook'
+        : '/api/whatsapp/webhook';
+    let resolvedUrl: URL;
+    let isInternalDirect = false;
+
+    try {
+      if (!rawTarget || rawTarget.startsWith('/')) {
+        const pathPart = rawTarget || defaultPath;
+        resolvedUrl = new URL(pathPart, `http://127.0.0.1:${PORT}`);
+        isInternalDirect = true;
+      } else {
+        resolvedUrl = new URL(rawTarget);
+      }
+    } catch {
+      res.status(400).json({
+        ok: false,
+        error: 'URL de webhook invalide. Utilisez un chemin /api/... ou une URL https://...',
+      });
+      return;
+    }
+
+    if (resolvedUrl.protocol !== 'http:' && resolvedUrl.protocol !== 'https:') {
+      res.status(400).json({
+        ok: false,
+        error: 'Seuls les protocoles HTTP et HTTPS sont autorisés.',
+      });
+      return;
+    }
+
+    if (!isInternalDirect) {
+      const hostname = resolvedUrl.hostname.toLowerCase();
+      const isPrivateHost =
+        hostname === 'localhost' ||
+        hostname === '127.0.0.1' ||
+        hostname === '::1' ||
+        hostname === '0.0.0.0' ||
+        hostname.startsWith('10.') ||
+        hostname.startsWith('192.168.') ||
+        hostname.startsWith('169.254.') ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(hostname);
+
+      const isSelfLocalPort =
+        (hostname === '127.0.0.1' || hostname === 'localhost') &&
+        (resolvedUrl.port === String(PORT) || resolvedUrl.port === '');
+
+      if (isSelfLocalPort && (resolvedUrl.pathname === '/' || resolvedUrl.pathname === '')) {
+        resolvedUrl = new URL(defaultPath, `http://127.0.0.1:${PORT}`);
+        isInternalDirect = true;
+      } else if (isSelfLocalPort && publicWebhookPaths.has(resolvedUrl.pathname)) {
+        resolvedUrl = new URL(`${resolvedUrl.pathname}${resolvedUrl.search}`, `http://127.0.0.1:${PORT}`);
+        isInternalDirect = true;
+      } else if (isPrivateHost) {
+        res.status(400).json({
+          ok: false,
+          error:
+            "127.0.0.1 / adresse locale non joignable de l'extérieur : utilisez /api/whatsapp/webhook ou votre URL publique https://ais-pre-...",
+        });
+        return;
+      }
+    }
+
+    const isMetaChallenge = channel === 'whatsapp' && mode === 'get_challenge';
+    const challengeToken = `dentaflow_diag_${Date.now()}`;
+    const effectiveVerifyToken =
+      verifyOverride || (process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim() || 'dentaflow-test-token';
+
+    if (isMetaChallenge) {
+      resolvedUrl.searchParams.set('hub.mode', 'subscribe');
+      resolvedUrl.searchParams.set('hub.verify_token', effectiveVerifyToken);
+      resolvedUrl.searchParams.set('hub.challenge', challengeToken);
+    }
+
+    const startedAt = Date.now();
+    try {
+      const fetchInit: RequestInit = {
+        method: mode === 'get_challenge' ? 'GET' : 'POST',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(8000),
+      };
+
+      if (mode === 'post_sample') {
+        if (channel === 'twilio' || channel === 'sms') {
+          const form = new URLSearchParams({
+            MessageSid: `SM_DIAG_${Date.now()}`,
+            MessageStatus: 'delivered',
+            DiagnosticTest: 'true',
+          });
+          fetchInit.headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
+          fetchInit.body = form.toString();
+        } else {
+          fetchInit.headers = { 'Content-Type': 'application/json' };
+          fetchInit.body = JSON.stringify({
+            object: 'whatsapp_business_account',
+            diagnosticTest: true,
+            entry: [
+              {
+                id: 'diagnostic',
+                changes: [
+                  {
+                    field: 'messages',
+                    value: {
+                      messaging_product: 'whatsapp',
+                      statuses: [{ id: `wamid.diag.${Date.now()}`, status: 'delivered' }],
+                    },
+                  },
+                ],
+              },
+            ],
+          });
+        }
+      }
+
+      const testResp = await fetch(resolvedUrl.toString(), fetchInit);
+      const latencyMs = Date.now() - startedAt;
+      const responseText = await testResp.text().catch(() => '');
+      const redirectLocation = testResp.headers.get('location') || null;
+      const redirectedToAuth = isAuthProxyRedirect(testResp.status, redirectLocation);
+
+      res.json({
+        ok: testResp.ok && (!isMetaChallenge || responseText.trim() === challengeToken),
+        testedUrl: isInternalDirect ? `${resolvedUrl.pathname}${resolvedUrl.search}` : resolvedUrl.toString(),
+        isInternalDirect,
+        method: mode === 'get_challenge' ? 'GET' : 'POST',
+        status: testResp.status,
+        latencyMs,
+        redirectedToAuth,
+        redirectLocation,
+        corsAllowOrigin: testResp.headers.get('access-control-allow-origin') || null,
+        contentType: testResp.headers.get('content-type') || null,
+        challengeMatched: isMetaChallenge ? responseText.trim() === challengeToken : null,
+        responsePreview: responseText.slice(0, 400),
+        recentEvents: getWebhookLogs(),
+      });
+    } catch (err) {
+      res.status(200).json({
+        ok: false,
+        testedUrl: isInternalDirect ? resolvedUrl.pathname : resolvedUrl.toString(),
+        isInternalDirect,
+        method: mode === 'get_challenge' ? 'GET' : 'POST',
+        status: 0,
+        latencyMs: Date.now() - startedAt,
+        redirectedToAuth: false,
+        redirectLocation: null,
+        corsAllowOrigin: null,
+        contentType: null,
+        challengeMatched: false,
+        responsePreview: '',
+        error: err instanceof Error ? err.message : 'Erreur réseau lors du test webhook.',
+        recentEvents: getWebhookLogs(),
+      });
+    }
   });
 
   app.post('/api/gateways/verify', async (req, res) => {
@@ -868,38 +1841,37 @@ async function startServer() {
     };
 
     if (waStatus.provider === 'whatsapp_cloud_api') {
-      try {
-        const businessToken = (
-          process.env.WHATSAPP_BUSINESS_TOKEN ||
-          process.env.WHATSAPP_CLOUD_ACCESS_TOKEN ||
-          ''
-        ).trim();
-        const phoneNumberId = (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
-        const resp = await fetch(
-          `https://graph.facebook.com/${encodeURIComponent(waStatus.graphVersion)}/${encodeURIComponent(phoneNumberId)}?fields=display_phone_number,verified_name,quality_rating`,
-          {
-            headers: { Authorization: `Bearer ${businessToken}` },
-            signal: AbortSignal.timeout(8000),
+      const cfg = resolveEffectiveWhatsAppConfig();
+      if (isLikelyPhoneNumberInsteadOfMetaId(cfg.phoneNumberId)) {
+        metaResult.error = `Valeur invalide dans WHATSAPP_PHONE_NUMBER_ID (« ${cfg.phoneNumberId} ») : vous avez saisi un numéro de téléphone. Indiquez l'ID numérique technique (~15 chiffres sans « + ») fourni par Meta Developers → WhatsApp → API Setup.`;
+      } else {
+        try {
+          const resp = await fetch(
+            `https://graph.facebook.com/${encodeURIComponent(cfg.graphVersion)}/${encodeURIComponent(cfg.phoneNumberId)}?fields=display_phone_number,verified_name,quality_rating`,
+            {
+              headers: { Authorization: `Bearer ${cfg.accessToken}` },
+              signal: AbortSignal.timeout(8000),
+            }
+          );
+          const data = (await resp.json().catch(() => ({}))) as {
+            display_phone_number?: string;
+            verified_name?: string;
+            quality_rating?: string;
+            error?: { message?: string };
+          };
+          if (resp.ok) {
+            metaResult.reachable = true;
+            metaResult.verifiedName = data.verified_name || 'WhatsApp Business';
+            metaResult.displayPhoneNumber = data.display_phone_number || '';
+            metaResult.qualityRating = data.quality_rating || '';
+          } else {
+            metaResult.error =
+              data.error?.message || `Erreur Meta Graph HTTP ${resp.status}`;
           }
-        );
-        const data = (await resp.json().catch(() => ({}))) as {
-          display_phone_number?: string;
-          verified_name?: string;
-          quality_rating?: string;
-          error?: { message?: string };
-        };
-        if (resp.ok) {
-          metaResult.reachable = true;
-          metaResult.verifiedName = data.verified_name || 'WhatsApp Business';
-          metaResult.displayPhoneNumber = data.display_phone_number || '';
-          metaResult.qualityRating = data.quality_rating || '';
-        } else {
+        } catch (err) {
           metaResult.error =
-            data.error?.message || `Erreur Meta Graph HTTP ${resp.status}`;
+            err instanceof Error ? err.message : 'Impossible de joindre graph.facebook.com';
         }
-      } catch (err) {
-        metaResult.error =
-          err instanceof Error ? err.message : 'Impossible de joindre graph.facebook.com';
       }
     }
 

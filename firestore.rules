@@ -366,7 +366,7 @@ service cloud.firestore {
 
     function isValidRecall(data) {
       return data.keys().hasAll(['patientId', 'patientName', 'reason', 'dueDate', 'channel', 'status', 'deliveryStatus', 'createdBy', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['patientId', 'patientName', 'patientPhone', 'practitionerId', 'reason', 'dueDate', 'channel', 'status', 'deliveryStatus', 'lastSentAt', 'notes', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['patientId', 'patientName', 'patientPhone', 'practitionerId', 'reason', 'dueDate', 'channel', 'status', 'deliveryStatus', 'providerMessageId', 'lastSentAt', 'notes', 'createdBy', 'createdAt', 'updatedAt'])
         && isValidId(data.patientId)
         && isValidNonEmptyString(data.patientName, 150)
         && (!('patientPhone' in data) || isValidOptionalString(data.patientPhone, 40))
@@ -375,7 +375,8 @@ service cloud.firestore {
         && isValidNonEmptyString(data.dueDate, 20)
         && data.channel in ['WhatsApp', 'SMS', 'Appel']
         && data.status in ['À faire', 'En retard', 'Envoyé', 'RDV pris']
-        && data.deliveryStatus in ['Non envoyé', 'Délivré', 'Lu', 'Échec']
+        && data.deliveryStatus in ['Non envoyé', 'Envoyé', 'Délivré', 'Lu', 'Échec']
+        && (!('providerMessageId' in data) || isValidOptionalString(data.providerMessageId, 140))
         && (!('lastSentAt' in data) || isValidOptionalString(data.lastSentAt, 40))
         && (!('notes' in data) || isValidOptionalString(data.notes, 300))
         && isValidId(data.createdBy)
@@ -880,7 +881,7 @@ service cloud.firestore {
         && incoming().createdBy == existing().createdBy
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['channel', 'status', 'deliveryStatus', 'lastSentAt', 'dueDate', 'notes', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['channel', 'status', 'deliveryStatus', 'providerMessageId', 'lastSentAt', 'dueDate', 'notes', 'updatedAt']);
       allow delete: if isValidId(recallId) && isTitulaire();
     }
 

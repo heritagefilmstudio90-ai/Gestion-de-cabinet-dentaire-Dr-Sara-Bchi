@@ -8,6 +8,7 @@ import {
   notifySWOfflineReady,
   setSWUpdateRunner,
 } from './lib/swUpdateStore';
+import {detectNativeCapacitor, initCapacitorPlugins} from './lib/capacitorBridge';
 
 const SW_UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000;
 const SW_VISIBILITY_THROTTLE_MS = 60 * 1000;
@@ -129,9 +130,7 @@ function clearDevServiceWorkers() {
   }
 }
 
-const isNativeCapacitor =
-  typeof window !== 'undefined' &&
-  (window.location.protocol === 'capacitor:' || 'Capacitor' in window);
+const isNativeCapacitor = detectNativeCapacitor();
 
 if (!isNativeCapacitor) {
   initServiceWorkerLifecycle();
@@ -140,3 +139,4 @@ if (!isNativeCapacitor) {
 }
 
 createRoot(document.getElementById('root')!).render(<App />);
+void initCapacitorPlugins();

@@ -1504,6 +1504,7 @@ export const RecallsView: React.FC = () => {
     saveRecord,
     openPatientFile,
     setActiveSection,
+    gatewayCapabilities,
     sendAppointmentReminder,
     dispatchRecallNotification,
     runDueSmsReminders,
@@ -1605,7 +1606,12 @@ export const RecallsView: React.FC = () => {
       const ok = await sendAppointmentReminder(apt, channel, { isAuto: false });
       if (ok) {
         if (channel === 'SMS') {
-          showToast(`Rappel SMS envoyé à ${apt.patientName}.`, 'success');
+          showToast(
+            gatewayCapabilities.smsConfigured
+              ? `Rappel SMS envoyé à ${apt.patientName}.`
+              : `Messages (SMS) ouvert pour ${apt.patientName} et journalisé.`,
+            'success'
+          );
         } else if (channel === 'WhatsApp') {
           showToast(`WhatsApp ouvert pour ${apt.patientName}.`, 'success');
         } else {
@@ -1675,7 +1681,12 @@ export const RecallsView: React.FC = () => {
     try {
       await dispatchRecallNotification(recall, effectiveChannel);
       if (effectiveChannel === 'SMS') {
-        showToast(`Rappel SMS envoyé à ${recall.patientName}.`, 'success');
+        showToast(
+          gatewayCapabilities.smsConfigured
+            ? `Rappel SMS envoyé à ${recall.patientName}.`
+            : `Messages (SMS) ouvert pour ${recall.patientName} et journalisé.`,
+          'success'
+        );
       } else if (effectiveChannel === 'WhatsApp') {
         showToast(`WhatsApp ouvert pour ${recall.patientName}.`, 'success');
       } else {
@@ -2036,6 +2047,8 @@ export const RecallsView: React.FC = () => {
                             className={
                               r.deliveryStatus === 'Délivré' || r.deliveryStatus === 'Lu'
                                 ? 'text-emerald-700 dark:text-emerald-400'
+                                : r.deliveryStatus === 'Envoyé'
+                                ? 'text-sky-700 dark:text-sky-400'
                                 : r.deliveryStatus === 'Échec'
                                 ? 'text-red-700 dark:text-red-400'
                                 : 'text-amber-700 dark:text-amber-400'

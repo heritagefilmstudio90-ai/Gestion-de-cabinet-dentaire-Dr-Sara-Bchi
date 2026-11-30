@@ -16,6 +16,9 @@ function normalizePhoneForSms(rawPhone) {
   if (/^0[567]\d{8}$/.test(trimmed)) {
     return `+212${trimmed.slice(1)}`;
   }
+  if (/^212[5-9]\d{8}$/.test(trimmed)) {
+    return `+${trimmed}`;
+  }
   return trimmed;
 }
 
@@ -39,6 +42,7 @@ test('Normalisation téléphonique Maroc (SMS & WhatsApp)', () => {
   assert.equal(normalizePhoneForSms('06 12-34.56.78'), '+212612345678');
   assert.equal(normalizePhoneForSms('0532101351'), '+212532101351');
   assert.equal(normalizePhoneForSms('00212612345678'), '+212612345678');
+  assert.equal(normalizePhoneForSms('212612345678'), '+212612345678');
   assert.equal(normalizePhoneDigitsForWhatsApp('+212 6 12 34 56 78'), '212612345678');
   assert.equal(normalizePhoneDigitsForWhatsApp('07 00 11 22 33'), '212700112233');
   assert.equal(normalizePhoneDigitsForWhatsApp(''), '');

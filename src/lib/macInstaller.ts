@@ -167,29 +167,142 @@ function sanitizeShellUrl(rawUrl: string): string {
   return 'https://dentaflow.local';
 }
 
-function buildIcoBytes(png256: Uint8Array): Uint8Array {
-  // Windows ICO container wrapping a 256x256 PNG (supported since Windows Vista+)
-  const headerSize = 6 + 16;
-  const out = new Uint8Array(headerSize + png256.length);
+async function renderPngToRgbaCanvas(
+  pngBytes: Uint8Array,
+  size: number
+): Promise<{ rgba: Uint8ClampedArray; pngRgbaBytes: Uint8Array }> {
+  const blob = new Blob([pngBytes as BlobPart], { type: 'image/png' });
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Image load failed'));
+      el.src = objectUrl;
+    });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('2D canvas unavailable');
+    }
+    ctx.clearRect(0, 0, size, size);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0, size, size);
+
+    const imageData = ctx.getImageData(0, 0, size, size);
+    const pngBlob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (result) => (result ? resolve(result) : reject(new Error('PNG encode failed'))),
+        'image/png'
+      );
+    });
+    const pngRgbaBytes = new Uint8Array(await pngBlob.arrayBuffer());
+    return { rgba: imageData.data, pngRgbaBytes };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+function encodeBmpDibForIco(size: number, rgba: Uint8ClampedArray): Uint8Array {
+  const headerSize = 40;
+  const xorSize = size * size * 4;
+  const andRowStride = Math.ceil(size / 32) * 4;
+  const andSize = andRowStride * size;
+  const out = new Uint8Array(headerSize + xorSize + andSize);
+  const view = new DataView(out.buffer);
+
+  // BITMAPINFOHEADER (40 bytes)
+  view.setUint32(0, headerSize, true);
+  view.setInt32(4, size, true);
+  view.setInt32(8, size * 2, true); // XOR + AND height
+  view.setUint16(12, 1, true); // planes
+  view.setUint16(14, 32, true); // 32-bit BGRA
+  view.setUint32(16, 0, true); // BI_RGB
+  view.setUint32(20, xorSize + andSize, true);
+
+  // Bottom-up BGRA pixels
+  let dst = headerSize;
+  for (let y = size - 1; y >= 0; y--) {
+    for (let x = 0; x < size; x++) {
+      const src = (y * size + x) * 4;
+      out[dst++] = rgba[src + 2]; // B
+      out[dst++] = rgba[src + 1]; // G
+      out[dst++] = rgba[src]; // R
+      out[dst++] = rgba[src + 3]; // A
+    }
+  }
+
+  // AND mask stays zeroed (alpha channel provides full 8-bit transparency)
+  return out;
+}
+
+function packIcoEntries(entries: Array<{ size: number; data: Uint8Array }>): Uint8Array {
+  const dirSize = 6 + 16 * entries.length;
+  let totalPayload = 0;
+  for (const e of entries) totalPayload += e.data.length;
+
+  const out = new Uint8Array(dirSize + totalPayload);
   const view = new DataView(out.buffer);
 
   // ICONDIR (6 bytes)
-  view.setUint16(0, 0, true); // reserved
-  view.setUint16(2, 1, true); // type = 1 (icon)
-  view.setUint16(4, 1, true); // image count = 1
+  view.setUint16(0, 0, true);
+  view.setUint16(2, 1, true); // 1 = ICO
+  view.setUint16(4, entries.length, true);
 
-  // ICONDIRENTRY (16 bytes)
-  out[6] = 0; // width: 0 means 256px
-  out[7] = 0; // height: 0 means 256px
-  out[8] = 0; // color palette count
-  out[9] = 0; // reserved
-  view.setUint16(10, 1, true); // color planes
-  view.setUint16(12, 32, true); // bits per pixel
-  view.setUint32(14, png256.length, true); // image byte size
-  view.setUint32(18, headerSize, true); // offset to PNG data
+  let dataOffset = dirSize;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const entryOffset = 6 + i * 16;
+    const dim = entry.size >= 256 ? 0 : entry.size;
+    out[entryOffset] = dim;
+    out[entryOffset + 1] = dim;
+    out[entryOffset + 2] = 0;
+    out[entryOffset + 3] = 0;
+    view.setUint16(entryOffset + 4, 1, true);
+    view.setUint16(entryOffset + 6, 32, true);
+    view.setUint32(entryOffset + 8, entry.data.length, true);
+    view.setUint32(entryOffset + 12, dataOffset, true);
 
-  out.set(png256, headerSize);
+    out.set(entry.data, dataOffset);
+    dataOffset += entry.data.length;
+  }
+
   return out;
+}
+
+async function buildWindowsIcoBytes(png256: Uint8Array): Promise<Uint8Array> {
+  try {
+    const [s16, s32, s48, s256] = await Promise.all([
+      renderPngToRgbaCanvas(png256, 16),
+      renderPngToRgbaCanvas(png256, 32),
+      renderPngToRgbaCanvas(png256, 48),
+      renderPngToRgbaCanvas(png256, 256),
+    ]);
+    return packIcoEntries([
+      { size: 16, data: encodeBmpDibForIco(16, s16.rgba) },
+      { size: 32, data: encodeBmpDibForIco(32, s32.rgba) },
+      { size: 48, data: encodeBmpDibForIco(48, s48.rgba) },
+      { size: 256, data: s256.pngRgbaBytes },
+    ]);
+  } catch {
+    return packIcoEntries([{ size: 256, data: png256 }]);
+  }
+}
+
+function toWindowsText(content: string, withUtf8Bom = false): Uint8Array {
+  const crlf = content.replace(/\r?\n/g, '\r\n');
+  const encoded = textEncoder.encode(crlf);
+  if (!withUtf8Bom) return encoded;
+  const withBom = new Uint8Array(3 + encoded.length);
+  withBom[0] = 0xef;
+  withBom[1] = 0xbb;
+  withBom[2] = 0xbf;
+  withBom.set(encoded, 3);
+  return withBom;
 }
 
 export async function downloadWindowsAppPackage(rawOrigin?: string): Promise<void> {
@@ -198,9 +311,29 @@ export async function downloadWindowsAppPackage(rawOrigin?: string): Promise<voi
   );
   const isDevProxyUrl = appUrl.includes('://ais-dev-');
   const png256 = await fetchBinaryAsset('/pwa-256x256.png');
-  const icoBytes = buildIcoBytes(png256);
+  const icoBytes = await buildWindowsIcoBytes(png256);
 
-  const vbsLauncher = `' Lanceur Windows (mode application autonome sans barre navigateur)
+  const browserOrderVbs = isDevProxyUrl
+    ? `browsers = Array( _
+  shell.ExpandEnvironmentStrings("%ProgramFiles%") & "\\Google\\Chrome\\Application\\chrome.exe", _
+  shell.ExpandEnvironmentStrings("%ProgramFiles(x86)%") & "\\Google\\Chrome\\Application\\chrome.exe", _
+  localAppData & "\\Google\\Chrome\\Application\\chrome.exe", _
+  shell.ExpandEnvironmentStrings("%ProgramFiles(x86)%") & "\\Microsoft\\Edge\\Application\\msedge.exe", _
+  shell.ExpandEnvironmentStrings("%ProgramFiles%") & "\\Microsoft\\Edge\\Application\\msedge.exe", _
+  localAppData & "\\Microsoft\\Edge\\Application\\msedge.exe", _
+  shell.ExpandEnvironmentStrings("%ProgramFiles%") & "\\BraveSoftware\\Brave-Browser\\Application\\brave.exe" _
+)`
+    : `browsers = Array( _
+  shell.ExpandEnvironmentStrings("%ProgramFiles(x86)%") & "\\Microsoft\\Edge\\Application\\msedge.exe", _
+  shell.ExpandEnvironmentStrings("%ProgramFiles%") & "\\Microsoft\\Edge\\Application\\msedge.exe", _
+  localAppData & "\\Microsoft\\Edge\\Application\\msedge.exe", _
+  shell.ExpandEnvironmentStrings("%ProgramFiles%") & "\\Google\\Chrome\\Application\\chrome.exe", _
+  shell.ExpandEnvironmentStrings("%ProgramFiles(x86)%") & "\\Google\\Chrome\\Application\\chrome.exe", _
+  localAppData & "\\Google\\Chrome\\Application\\chrome.exe", _
+  shell.ExpandEnvironmentStrings("%ProgramFiles%") & "\\BraveSoftware\\Brave-Browser\\Application\\brave.exe" _
+)`;
+
+  const vbsLauncher = `' Lanceur Windows (fenetre dediee sans barre navigateur)
 Option Explicit
 Dim shell, fso, localAppData, profileDir, appUrl, browsers, b, cmd, extraArgs
 Set shell = CreateObject("WScript.Shell")
@@ -215,15 +348,7 @@ extraArgs = ${
       : `"--user-data-dir=""" & profileDir & """ --no-first-run --no-default-browser-check --disable-features=msEdgeSidebarV2 --window-size=1440,900"`
   }
 
-browsers = Array( _
-  shell.ExpandEnvironmentStrings("%ProgramFiles(x86)%") & "\\Microsoft\\Edge\\Application\\msedge.exe", _
-  shell.ExpandEnvironmentStrings("%ProgramFiles%") & "\\Microsoft\\Edge\\Application\\msedge.exe", _
-  localAppData & "\\Microsoft\\Edge\\Application\\msedge.exe", _
-  shell.ExpandEnvironmentStrings("%ProgramFiles%") & "\\Google\\Chrome\\Application\\chrome.exe", _
-  shell.ExpandEnvironmentStrings("%ProgramFiles(x86)%") & "\\Google\\Chrome\\Application\\chrome.exe", _
-  localAppData & "\\Google\\Chrome\\Application\\chrome.exe", _
-  shell.ExpandEnvironmentStrings("%ProgramFiles%") & "\\BraveSoftware\\Brave-Browser\\Application\\brave.exe" _
-)
+${browserOrderVbs}
 
 For Each b In browsers
   If fso.FileExists(b) Then
@@ -236,9 +361,101 @@ Next
 shell.Run """" & appUrl & """", 1, False
 `;
 
-  const psInstaller = `$ErrorActionPreference = 'Stop'
+  const vbsFallbackInstaller = `' Installateur de secours Windows (sans PowerShell)
+Option Explicit
+Dim shell, fso, sourceDir, localAppData, installDir, vbsSrc, icoSrc, vbsDst, icoDst
+Dim browsers, b, browserExe, desktopPath, programsPath, startDir, linkPaths, targetPath, shortcut
+Dim appUrl, profileDir, launchArgs
+
+Set shell = CreateObject("WScript.Shell")
+Set fso = CreateObject("Scripting.FileSystemObject")
+
+sourceDir = fso.GetParentFolderName(WScript.ScriptFullName)
+localAppData = shell.ExpandEnvironmentStrings("%LOCALAPPDATA%")
+installDir = localAppData & "\\CabinetDrSaraBchi-Win"
+If Not fso.FolderExists(installDir) Then fso.CreateFolder(installDir)
+
+vbsSrc = sourceDir & "\\Lancer Gestion de cabinet dentaire Dr. Sara Bchi.vbs"
+icoSrc = sourceDir & "\\Cabinet-Dr-Sara-Bchi.ico"
+vbsDst = installDir & "\\Lancer Gestion de cabinet dentaire Dr. Sara Bchi.vbs"
+icoDst = installDir & "\\Cabinet-Dr-Sara-Bchi.ico"
+
+If Not fso.FileExists(icoSrc) Or Not fso.FileExists(vbsSrc) Then
+  MsgBox "Extrayez d'abord tout le dossier ZIP (Clic droit -> Extraire tout...) avant de lancer Installer sur Windows.", 48, "Dr. Sara Bchi"
+  WScript.Quit 1
+End If
+
+fso.CopyFile vbsSrc, vbsDst, True
+fso.CopyFile icoSrc, icoDst, True
+
+appUrl = "${appUrl}"
+profileDir = installDir & "\\Profile"
+${browserOrderVbs}
+
+browserExe = ""
+For Each b In browsers
+  If fso.FileExists(b) Then
+    browserExe = b
+    Exit For
+  End If
+Next
+
+launchArgs = ${
+    isDevProxyUrl
+      ? `"--app=""" & appUrl & """ --no-first-run --no-default-browser-check --disable-features=msEdgeSidebarV2 --window-size=1440,900"`
+      : `"--app=""" & appUrl & """ --user-data-dir=""" & profileDir & """ --no-first-run --no-default-browser-check --disable-features=msEdgeSidebarV2 --window-size=1440,900"`
+  }
+
+desktopPath = shell.SpecialFolders("Desktop")
+programsPath = shell.SpecialFolders("Programs")
+startDir = programsPath & "\\Gestion de cabinet dentaire Dr. Sara Bchi"
+If Not fso.FolderExists(startDir) Then fso.CreateFolder(startDir)
+
+linkPaths = Array( _
+  desktopPath & "\\Gestion de cabinet dentaire Dr. Sara Bchi.lnk", _
+  startDir & "\\Gestion de cabinet dentaire Dr. Sara Bchi.lnk" _
+)
+
+For Each targetPath In linkPaths
+  On Error Resume Next
+  Set shortcut = shell.CreateShortcut(targetPath)
+  If browserExe <> "" Then
+    shortcut.TargetPath = browserExe
+    shortcut.Arguments = launchArgs
+  Else
+    shortcut.TargetPath = "wscript.exe"
+    shortcut.Arguments = """" & vbsDst & """"
+  End If
+  shortcut.WorkingDirectory = installDir
+  shortcut.IconLocation = icoDst & ",0"
+  shortcut.Description = "Gestion de cabinet dentaire Dr. Sara Bchi"
+  shortcut.Save
+  On Error GoTo 0
+Next
+
+If browserExe <> "" Then
+  shell.Run """" & browserExe & """ " & launchArgs, 1, False
+Else
+  shell.Run "wscript.exe """ & vbsDst & """", 1, False
+End If
+`;
+
+  const browserRootsPs = isDevProxyUrl
+    ? `$RelativeBrowsers = @(
+  'Google\\Chrome\\Application\\chrome.exe',
+  'Microsoft\\Edge\\Application\\msedge.exe',
+  'BraveSoftware\\Brave-Browser\\Application\\brave.exe'
+)`
+    : `$RelativeBrowsers = @(
+  'Microsoft\\Edge\\Application\\msedge.exe',
+  'Google\\Chrome\\Application\\chrome.exe',
+  'BraveSoftware\\Brave-Browser\\Application\\brave.exe'
+)`;
+
+  const psInstaller = `$ErrorActionPreference = 'Continue'
 $SourceDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$InstallDir = Join-Path $env:LOCALAPPDATA 'CabinetDrSaraBchi-Win'
+$BaseLocal = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE 'AppData\\Local' }
+$InstallDir = Join-Path $BaseLocal 'CabinetDrSaraBchi-Win'
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
 $VbsSrc = Join-Path $SourceDir 'Lancer Gestion de cabinet dentaire Dr. Sara Bchi.vbs'
@@ -246,32 +463,52 @@ $IcoSrc = Join-Path $SourceDir 'Cabinet-Dr-Sara-Bchi.ico'
 $VbsDst = Join-Path $InstallDir 'Lancer Gestion de cabinet dentaire Dr. Sara Bchi.vbs'
 $IcoDst = Join-Path $InstallDir 'Cabinet-Dr-Sara-Bchi.ico'
 
-if (-not (Test-Path $IcoSrc)) {
-  throw "Extrayez d'abord tout le dossier ZIP avant de lancer Installer sur Windows.bat."
+if (-not (Test-Path $IcoSrc) -or -not (Test-Path $VbsSrc)) {
+  Write-Host "Extrayez d'abord tout le dossier ZIP (Clic droit -> Extraire tout...) avant de lancer Installer sur Windows.bat." -ForegroundColor Yellow
+  exit 1
 }
 
+try { Get-ChildItem -Path $SourceDir | Unblock-File -ErrorAction SilentlyContinue } catch {}
 Copy-Item -Path $VbsSrc -Destination $VbsDst -Force
 Copy-Item -Path $IcoSrc -Destination $IcoDst -Force
 try { Unblock-File -Path $VbsDst -ErrorAction SilentlyContinue } catch {}
 
 $AppUrl = '${appUrl}'
 $ProfileDir = Join-Path $InstallDir 'Profile'
-$Candidates = @(
-  (Join-Path $env:ProgramFiles 'Microsoft\\Edge\\Application\\msedge.exe'),
-  (Join-Path \${env:ProgramFiles(x86)} 'Microsoft\\Edge\\Application\\msedge.exe'),
-  (Join-Path $env:LOCALAPPDATA 'Microsoft\\Edge\\Application\\msedge.exe'),
-  (Join-Path $env:ProgramFiles 'Google\\Chrome\\Application\\chrome.exe'),
-  (Join-Path \${env:ProgramFiles(x86)} 'Google\\Chrome\\Application\\chrome.exe'),
-  (Join-Path $env:LOCALAPPDATA 'Google\\Chrome\\Application\\chrome.exe'),
-  (Join-Path $env:ProgramFiles 'BraveSoftware\\Brave-Browser\\Application\\brave.exe')
-)
-$BrowserExe = $Candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+
+$Roots = @($env:ProgramFiles, \${env:ProgramFiles(x86)}, $BaseLocal) | Where-Object { $_ -and (Test-Path $_) }
+${browserRootsPs}
+$BrowserExe = $null
+foreach ($rel in $RelativeBrowsers) {
+  foreach ($root in $Roots) {
+    $candidate = Join-Path $root $rel
+    if (Test-Path $candidate) {
+      $BrowserExe = $candidate
+      break
+    }
+  }
+  if ($BrowserExe) { break }
+}
 
 $Wsh = New-Object -ComObject WScript.Shell
-$DesktopLink = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Gestion de cabinet dentaire Dr. Sara Bchi.lnk'
-$StartMenuDir = Join-Path ([Environment]::GetFolderPath('Programs')) 'Gestion de cabinet dentaire Dr. Sara Bchi'
-New-Item -ItemType Directory -Force -Path $StartMenuDir | Out-Null
-$StartLink = Join-Path $StartMenuDir 'Gestion de cabinet dentaire Dr. Sara Bchi.lnk'
+$DesktopDir = [Environment]::GetFolderPath('Desktop')
+if (-not $DesktopDir) { $DesktopDir = $Wsh.SpecialFolders('Desktop') }
+if (-not $DesktopDir) { $DesktopDir = Join-Path $env:USERPROFILE 'Desktop' }
+
+$ProgramsDir = [Environment]::GetFolderPath('Programs')
+if (-not $ProgramsDir) { $ProgramsDir = $Wsh.SpecialFolders('Programs') }
+
+$ShortcutTargets = @()
+if ($DesktopDir -and (Test-Path $DesktopDir)) {
+  $ShortcutTargets += (Join-Path $DesktopDir 'Gestion de cabinet dentaire Dr. Sara Bchi.lnk')
+}
+if ($ProgramsDir -and (Test-Path $ProgramsDir)) {
+  $StartMenuDir = Join-Path $ProgramsDir 'Gestion de cabinet dentaire Dr. Sara Bchi'
+  New-Item -ItemType Directory -Force -Path $StartMenuDir -ErrorAction SilentlyContinue | Out-Null
+  if (Test-Path $StartMenuDir) {
+    $ShortcutTargets += (Join-Path $StartMenuDir 'Gestion de cabinet dentaire Dr. Sara Bchi.lnk')
+  }
+}
 
 $LaunchArgs = ${
     isDevProxyUrl
@@ -279,19 +516,29 @@ $LaunchArgs = ${
       : `'"--app=' + $AppUrl + '" "--user-data-dir=' + $ProfileDir + '" --no-first-run --no-default-browser-check --disable-features=msEdgeSidebarV2 --window-size=1440,900'`
   }
 
-foreach ($TargetLink in @($DesktopLink, $StartLink)) {
-  $Shortcut = $Wsh.CreateShortcut($TargetLink)
-  if ($BrowserExe) {
-    $Shortcut.TargetPath = $BrowserExe
-    $Shortcut.Arguments = $LaunchArgs
-  } else {
-    $Shortcut.TargetPath = 'wscript.exe'
-    $Shortcut.Arguments = '"' + $VbsDst + '"'
+$CreatedCount = 0
+foreach ($TargetLink in $ShortcutTargets) {
+  try {
+    $Shortcut = $Wsh.CreateShortcut($TargetLink)
+    if ($BrowserExe) {
+      $Shortcut.TargetPath = $BrowserExe
+      $Shortcut.Arguments = $LaunchArgs
+    } else {
+      $Shortcut.TargetPath = 'wscript.exe'
+      $Shortcut.Arguments = '"' + $VbsDst + '"'
+    }
+    $Shortcut.WorkingDirectory = $InstallDir
+    $Shortcut.IconLocation = $IcoDst + ',0'
+    $Shortcut.Description = 'Gestion de cabinet dentaire Dr. Sara Bchi'
+    $Shortcut.Save()
+    $CreatedCount++
+  } catch {
+    Write-Host ("Avertissement raccourci (" + $TargetLink + ") : " + $_.Exception.Message) -ForegroundColor Yellow
   }
-  $Shortcut.WorkingDirectory = $InstallDir
-  $Shortcut.IconLocation = $IcoDst + ',0'
-  $Shortcut.Description = 'Gestion de cabinet dentaire Dr. Sara Bchi'
-  $Shortcut.Save()
+}
+
+if ($CreatedCount -eq 0) {
+  exit 2
 }
 
 Write-Host 'Gestion de cabinet dentaire Dr. Sara Bchi installe sur le Bureau et dans le Menu Demarrer !' -ForegroundColor Green
@@ -302,46 +549,80 @@ if ($BrowserExe) {
 }
 `;
 
+  // Pure ASCII + CRLF so cmd.exe parses cleanly across all Windows locales
   const batInstaller = `@echo off
-chcp 65001 >nul
-if not exist "%~dp0Cabinet-Dr-Sara-Bchi.ico" (
+setlocal
+if not exist "%~dp0ressources\\Cabinet-Dr-Sara-Bchi.ico" (
   echo.
-  echo [ATTENTION] Vous devez d'abord extraire le fichier ZIP ^(Clic droit -^> Extraire tout...^) avant de lancer cet installateur.
+  echo [ATTENTION] Extrayez d'abord tout le fichier ZIP ^(Clic droit -^> Extraire tout...^) avant de lancer cet installateur.
   echo.
   pause
   exit /b 1
 )
 echo Installation de Gestion de cabinet dentaire Dr. Sara Bchi sur Windows...
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Installer-Cabinet-Dr-Sara-Bchi.ps1"
-if errorlevel 1 (
-  echo.
-  echo Erreur pendant l'installation. Essayez "Lancer Gestion de cabinet dentaire Dr. Sara Bchi.vbs".
-  pause
-)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0ressources\\Installer-Cabinet-Dr-Sara-Bchi.ps1"
+if not errorlevel 1 exit /b 0
+echo.
+echo Passage au mode d'installation alternatif Windows...
+wscript.exe //NoLogo "%~dp0ressources\\Installer-Secours.vbs"
+if not errorlevel 1 exit /b 0
+echo.
+echo [ERREUR] Windows a bloque l'installation automatique.
+echo Double-cliquez sur "ressources\\Lancer Gestion de cabinet dentaire Dr. Sara Bchi.vbs"
+echo ou installez depuis Chrome / Edge : menu -> Installer la page en tant qu'application.
+echo.
+pause
+exit /b 1
 `;
 
   const readmeWin = `Gestion de cabinet dentaire Dr. Sara Bchi (Windows 10 / 11)
 ==================================================================
 
-INSTALLATION SUR WINDOWS (en 1 double-clic) :
+METHODE 1 (Recommandee, sans blocage SmartScreen) — Chrome ou Microsoft Edge :
+1. Ouvrez l'adresse du cabinet dans Google Chrome ou Microsoft Edge :
+   ${appUrl}
+2. Cliquez sur l'icone d'installation dans la barre d'adresse (en haut a droite)
+   ou via le menu :
+   - Chrome : ⋮ -> Caster, enregistrer et partager -> Installer la page en tant qu'application...
+   - Edge   : ⋯ -> Applications -> Installer ce site en tant qu'application
 
+METHODE 2 — Paquet ZIP (1 double-clic) :
 1. Faites un clic droit sur ce fichier ZIP -> "Extraire tout..."
+   (Ne lancez pas le fichier directement a l'interieur du ZIP !)
 2. Ouvrez le dossier extrait et double-cliquez sur :
    "Installer sur Windows.bat"
+   (NE cliquez pas sur le fichier .ico dans le sous-dossier ressources : ce n'est que l'image du logo !)
    (Si Windows SmartScreen affiche un avertissement : "Informations complementaires" -> "Executer quand meme").
-3. Un raccourci "Gestion de cabinet dentaire Dr. Sara Bchi" (avec le logo du cabinet) est cree
-   automatiquement sur votre Bureau et dans votre Menu Demarrer.
-4. L'application s'ouvre dans sa propre fenetre bureau (sans barre navigateur ni onglets).
+3. Un raccourci "Gestion de cabinet dentaire Dr. Sara Bchi" est cree sur votre Bureau et Menu Demarrer.
 
 URL liee : ${appUrl}
 `;
 
   const blob = buildZipBlob([
-    { name: 'Cabinet-Dr-Sara-Bchi-Windows/Cabinet-Dr-Sara-Bchi.ico', data: icoBytes },
-    { name: 'Cabinet-Dr-Sara-Bchi-Windows/Lancer Gestion de cabinet dentaire Dr. Sara Bchi.vbs', data: vbsLauncher },
-    { name: 'Cabinet-Dr-Sara-Bchi-Windows/Installer-Cabinet-Dr-Sara-Bchi.ps1', data: psInstaller },
-    { name: 'Cabinet-Dr-Sara-Bchi-Windows/Installer sur Windows.bat', data: batInstaller },
-    { name: 'Cabinet-Dr-Sara-Bchi-Windows/LISEZ-MOI-WINDOWS.txt', data: readmeWin },
+    {
+      name: 'Cabinet-Dr-Sara-Bchi-Windows/Installer sur Windows.bat',
+      data: toWindowsText(batInstaller),
+    },
+    {
+      name: 'Cabinet-Dr-Sara-Bchi-Windows/LISEZ-MOI-WINDOWS.txt',
+      data: toWindowsText(readmeWin),
+    },
+    {
+      name: 'Cabinet-Dr-Sara-Bchi-Windows/ressources/Cabinet-Dr-Sara-Bchi.ico',
+      data: icoBytes,
+    },
+    {
+      name: 'Cabinet-Dr-Sara-Bchi-Windows/ressources/Lancer Gestion de cabinet dentaire Dr. Sara Bchi.vbs',
+      data: toWindowsText(vbsLauncher),
+    },
+    {
+      name: 'Cabinet-Dr-Sara-Bchi-Windows/ressources/Installer-Secours.vbs',
+      data: toWindowsText(vbsFallbackInstaller),
+    },
+    {
+      name: 'Cabinet-Dr-Sara-Bchi-Windows/ressources/Installer-Cabinet-Dr-Sara-Bchi.ps1',
+      data: toWindowsText(psInstaller, true),
+    },
   ]);
 
   triggerBlobDownload(blob, 'Cabinet-Dr-Sara-Bchi-Windows.zip');

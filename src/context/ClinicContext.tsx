@@ -5,6 +5,7 @@ import {
   getRedirectResult,
   linkWithCredential,
   onAuthStateChanged,
+  reauthenticateWithPopup,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
@@ -52,6 +53,7 @@ import { formatDateFR, generateSafeId, todayISO } from '../lib/formatters';
 import {
   DEFAULT_SMS_REMINDER_SETTINGS,
   buildRecallSmsNotes,
+  buildSmsUri,
   buildTelUri,
   buildWhatsAppUrl,
   formatSmsReminderMessage,
@@ -60,7 +62,7 @@ import {
   stripRecallAppointmentTag,
   triggerExternalActionLink,
 } from '../lib/smsReminders';
-import { sendSmsViaGateway, sendWhatsAppViaGateway } from '../lib/smsGateway';
+import { fetchSystemHealth, sendSmsViaGateway, sendWhatsAppViaGateway } from '../lib/smsGateway';
 import { loadAllCabinetCsvData, CabinetCsvBundle } from '../lib/cabinetCsvData';
 import {
   ActivityCategory,
@@ -209,10 +211,26 @@ interface ClinicContextValue {
   fetchClinicalNotesForExport: () => Promise<ClinicalNote[]>;
   favoritePatientIds: string[];
   toggleFavoritePatient: (patientId: string) => void;
+  gatewayCapabilities: {
+    smsConfigured: boolean;
+    whatsappConfigured: boolean;
+    loaded: boolean;
+  };
+  refreshGatewayCapabilities: () => Promise<{
+    smsConfigured: boolean;
+    whatsappConfigured: boolean;
+  }>;
   sendAppointmentReminder: (
     apt: Appointment,
     channel: 'SMS' | 'WhatsApp' | 'Appel',
-    options?: { isAuto?: boolean; customMessage?: string }
+    options?: {
+      isAuto?: boolean;
+      customMessage?: string;
+      templateMode?: 'text' | 'template';
+      templateName?: string;
+      templateLang?: string;
+      templateNoParams?: boolean;
+    }
   ) => Promise<boolean>;
   sendAppointmentSmsReminder: (
     apt: Appointment,
@@ -221,6 +239,11 @@ interface ClinicContextValue {
   dispatchRecallNotification: (
     recall: Recall,
     channelOverride?: 'SMS' | 'WhatsApp' | 'Appel'
+  ) => Promise<boolean>;
+  contactPatientDirect: (
+    patient: Patient,
+    channel: 'SMS' | 'WhatsApp' | 'Appel',
+    customMessage?: string
   ) => Promise<boolean>;
   runDueSmsReminders: (manual?: boolean) => Promise<number>;
   activityLogs: ActivityLogEntry[];
@@ -303,7 +326,7 @@ const FIRESTORE_ALLOWED_FIELDS: Record<string, string[]> = {
   ],
   recalls: [
     'patientId', 'patientName', 'patientPhone', 'practitionerId', 'reason', 'dueDate',
-    'channel', 'status', 'deliveryStatus', 'lastSentAt', 'notes', 'createdBy',
+    'channel', 'status', 'deliveryStatus', 'providerMessageId', 'lastSentAt', 'notes', 'createdBy',
   ],
   expenses: [
     'date', 'category', 'expenseType', 'label', 'supplier', 'amount', 'paymentMethod',
@@ -404,6 +427,28 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [activityStorageReady, setActivityStorageReady] = useState(false);
   const [printableDoc, setPrintableDocState] = useState<PrintableDocumentPayload | null>(null);
   const [toastMessage, setToastMessage] = useState<{ text: string; tone: 'success' | 'error' | 'info' } | null>(null);
+  const [gatewayCapabilities, setGatewayCapabilities] = useState<{
+    smsConfigured: boolean;
+    whatsappConfigured: boolean;
+    loaded: boolean;
+  }>({
+    smsConfigured: false,
+    whatsappConfigured: false,
+    loaded: false,
+  });
+
+  const refreshGatewayCapabilities = useCallback(async () => {
+    const health = await fetchSystemHealth();
+    const next = {
+      smsConfigured: Boolean(health?.smsGateway?.configured),
+      whatsappConfigured: Boolean(health?.whatsappGateway?.configured),
+    };
+    setGatewayCapabilities({
+      ...next,
+      loaded: Boolean(health),
+    });
+    return next;
+  }, []);
 
   useEffect(() => {
     return subscribeSyncErrorLogs(setSyncErrorLogs);
@@ -544,7 +589,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                   clinicName: 'Cabinet Dentaire Dr. Sara Bchi',
                   subtitle: 'Chirurgien - Dentiste',
                   address: "42 Boulevard d'Anfa, Résidence Les Jasmins, Casablanca 20000",
-                  phone: '+212 532 101 351',
+                  phone: '+212603710593',
                   email: 'contact@cabinet-dr-bchi.ma',
                   ice: '002849103000048',
                   ifNumber: '40291844',
@@ -567,6 +612,16 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                   betaZeroInitialized: true,
                   updatedAt: serverTimestamp(),
                 });
+                window.localStorage.setItem('dentaflow_clinic_phone_migrated_v1', '1');
+              } else if (window.localStorage.getItem('dentaflow_clinic_phone_migrated_v1') !== '1') {
+                const existingPhone = String(clinicSnap.data()?.phone || '').replace(/\s+/g, '');
+                if (!existingPhone || existingPhone === '+212532101351' || existingPhone === '0532101351') {
+                  await updateDoc(clinicRef, {
+                    phone: '+212603710593',
+                    updatedAt: serverTimestamp(),
+                  });
+                }
+                window.localStorage.setItem('dentaflow_clinic_phone_migrated_v1', '1');
               }
             } catch (seedErr) {
               console.warn('Initialisation des paramètres du cabinet ignorée:', seedErr);
@@ -680,11 +735,13 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
   }, [activeSessionUid, actualRole]);
 
-  // Verify live Firestore connectivity on authenticated session start & auto-flush pending offline writes when coming back online
+  // Verify live Firestore connectivity & backend messaging capabilities on authenticated session start
   useEffect(() => {
     if (!activeSessionUid) return;
     let disposed = false;
     let wasOffline = typeof navigator !== 'undefined' ? !navigator.onLine : false;
+
+    void refreshGatewayCapabilities();
 
     void testConnection().then((ok) => {
       if (!disposed && ok) {
@@ -1690,16 +1747,35 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (!newPassword || newPassword.length < 6) {
         throw new Error('Le mot de passe doit contenir au moins 6 caractères.');
       }
-      try {
+      const applyPassword = async () => {
         const hasPasswordProvider = current.providerData.some((p) => p.providerId === 'password');
         if (hasPasswordProvider) {
           await updatePassword(current, newPassword);
         } else {
-          const credential = EmailAuthProvider.credential(current.email, newPassword);
+          const credential = EmailAuthProvider.credential(current.email!, newPassword);
           await linkWithCredential(current, credential);
         }
+      };
+
+      try {
+        await applyPassword();
         showToast('Votre mot de passe de connexion a été enregistré avec succès.', 'success');
       } catch (err) {
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code || '')
+            : '';
+        const hasGoogleProvider = current.providerData.some((p) => p.providerId === 'google.com');
+        if (code === 'auth/requires-recent-login' && hasGoogleProvider) {
+          try {
+            await reauthenticateWithPopup(current, googleProvider);
+            await applyPassword();
+            showToast('Votre mot de passe de connexion a été enregistré avec succès.', 'success');
+            return;
+          } catch (reauthErr) {
+            throw new Error(mapFirebaseAuthError(reauthErr));
+          }
+        }
         throw new Error(mapFirebaseAuthError(err));
       }
     },
@@ -2193,7 +2269,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             }
             return rawData;
           }
-          return pickKeys(['channel', 'status', 'deliveryStatus', 'lastSentAt', 'dueDate', 'notes']);
+          return pickKeys(['channel', 'status', 'deliveryStatus', 'providerMessageId', 'lastSentAt', 'dueDate', 'notes']);
         }
         case 'cashClosures': {
           if (isCreate) {
@@ -2523,10 +2599,42 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           const snap = await tx.get(settingsRef);
           const current = snap.exists() ? Number(snap.data()?.[counterKey] || 0) : 0;
           const next = Math.max(current, minBaseline) + 1;
-          tx.update(settingsRef, {
-            [counterKey]: next,
-            updatedAt: serverTimestamp(),
-          });
+          if (snap.exists()) {
+            tx.update(settingsRef, {
+              [counterKey]: next,
+              updatedAt: serverTimestamp(),
+            });
+          } else if (actualRole === 'titulaire') {
+            tx.set(settingsRef, {
+              clinicName: clinicSettings?.clinicName || 'Cabinet Dentaire Dr. Sara Bchi',
+              subtitle: clinicSettings?.subtitle || 'Chirurgien - Dentiste',
+              address: clinicSettings?.address || "42 Boulevard d'Anfa, Résidence Les Jasmins, Casablanca 20000",
+              phone: clinicSettings?.phone || '+212603710593',
+              email: clinicSettings?.email || 'contact@cabinet-dr-bchi.ma',
+              ice: clinicSettings?.ice || '002849103000048',
+              ifNumber: clinicSettings?.ifNumber || '40291844',
+              patente: clinicSettings?.patente || '34781209',
+              inpe: clinicSettings?.inpe || '012489310',
+              currency: 'MAD',
+              chairs: clinicSettings?.chairs || ['Fauteuil 1', 'Fauteuil 2', 'Fauteuil 3'],
+              workingHours: clinicSettings?.workingHours || {
+                start: '09:00',
+                end: '18:00',
+                lunchStart: '13:00',
+                lunchEnd: '15:00',
+                saturdayStart: '09:00',
+                saturdayEnd: '13:00',
+              },
+              smsReminders: clinicSettings?.smsReminders || DEFAULT_SMS_REMINDER_SETTINGS,
+              invoiceCounter: counterKey === 'invoiceCounter' ? next : 0,
+              quoteCounter: counterKey === 'quoteCounter' ? next : 0,
+              receiptCounter: counterKey === 'receiptCounter' ? next : 0,
+              betaZeroInitialized: true,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            throw new Error('Document settings/clinic inexistant.');
+          }
           return next;
         });
         return nextVal;
@@ -2694,25 +2802,38 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     recalls,
     clinicSettings,
     patients,
+    gatewayCapabilities,
   });
   latestSmsStateRef.current = {
     appointments,
     recalls,
     clinicSettings,
     patients,
+    gatewayCapabilities,
   };
 
   const sendAppointmentReminder = useCallback(
     async (
       apt: Appointment,
       channel: 'SMS' | 'WhatsApp' | 'Appel',
-      options?: { isAuto?: boolean; customMessage?: string }
+      options?: {
+        isAuto?: boolean;
+        customMessage?: string;
+        templateMode?: 'text' | 'template';
+        templateName?: string;
+        templateLang?: string;
+        templateNoParams?: boolean;
+      }
     ): Promise<boolean> => {
       if (!user || !staffProfile?.active) return false;
       if (actualRole === 'assistant') return false;
 
-      const { recalls: currentRecalls, clinicSettings: currentSettings, patients: currentPatients } =
-        latestSmsStateRef.current;
+      const {
+        recalls: currentRecalls,
+        clinicSettings: currentSettings,
+        patients: currentPatients,
+        gatewayCapabilities: currentGatewayCaps,
+      } = latestSmsStateRef.current;
 
       const isAuto = Boolean(options?.isAuto) && channel === 'SMS';
       const alreadyTagged = currentRecalls.some(
@@ -2756,6 +2877,17 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             : 'Rappel SMS manuel';
           const reason = `${reasonPrefix} · RDV ${apt.startTime} (${apt.actType})`.slice(0, 155);
 
+          // In test mode (no Twilio/webhook API configured), launch the native Messages app synchronously
+          // during the user click gesture before awaiting network/Firestore calls.
+          const nativeSmsUri = !isAuto ? buildSmsUri(phone, message) : null;
+          if (!isAuto && !nativeSmsUri) {
+            throw new Error('Numéro de téléphone invalide pour envoyer un SMS.');
+          }
+          const useNativeSmsTest = !isAuto && !currentGatewayCaps.smsConfigured;
+          if (useNativeSmsTest && nativeSmsUri) {
+            triggerExternalActionLink(nativeSmsUri, false);
+          }
+
           const gatewayRes = await sendSmsViaGateway({
             to: phone,
             message,
@@ -2764,7 +2896,8 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             clinicName: currentSettings?.clinicName,
           });
 
-          const deliveryStatus: 'Non envoyé' | 'Délivré' | 'Échec' = !gatewayRes.ok
+          const effectiveOk = useNativeSmsTest ? true : gatewayRes.ok;
+          const deliveryStatus: 'Non envoyé' | 'Délivré' | 'Échec' = !effectiveOk
             ? 'Échec'
             : gatewayRes.delivered
             ? 'Délivré'
@@ -2781,7 +2914,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               reason,
               dueDate: (apt.date || '').slice(0, 20),
               channel: 'SMS',
-              status: gatewayRes.ok ? 'Envoyé' : 'À faire',
+              status: effectiveOk ? 'Envoyé' : 'À faire',
               deliveryStatus,
               lastSentAt: nowIso,
               notes: buildRecallSmsNotes(apt.id, message),
@@ -2790,7 +2923,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             true
           );
 
-          if (!gatewayRes.ok) {
+          if (!effectiveOk) {
             dispatchedSmsAptIdsRef.current.delete(apt.id);
             throw new Error(gatewayRes.error || "Échec d'envoi sur la passerelle SMS.");
           }
@@ -2811,6 +2944,37 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           if (!fallbackWaUrl) {
             throw new Error('Numéro de téléphone invalide pour WhatsApp.');
           }
+          const reason = `Rappel WhatsApp · RDV ${apt.startTime} (${apt.actType})`.slice(0, 155);
+
+          // When Meta WhatsApp Cloud API is not configured yet, open wa.me synchronously so popup blockers never block it.
+          if (!currentGatewayCaps.whatsappConfigured) {
+            triggerExternalActionLink(fallbackWaUrl, true);
+            await saveRecord(
+              'recalls',
+              generateSafeId('wa'),
+              {
+                patientId: apt.patientId,
+                patientName: (apt.patientName || 'Patient').slice(0, 145),
+                patientPhone: phone,
+                practitionerId: apt.practitionerId || user.uid,
+                reason,
+                dueDate: (apt.date || '').slice(0, 20),
+                channel: 'WhatsApp',
+                status: 'Envoyé',
+                deliveryStatus: 'Non envoyé',
+                lastSentAt: nowIso,
+                notes: buildRecallSmsNotes(apt.id, message),
+                createdBy: user.uid,
+              },
+              true
+            );
+            if (canUpdateAptReminderStatus) {
+              await saveRecord('appointments', apt.id, {
+                reminderStatus: 'WhatsApp envoyé',
+              });
+            }
+            return true;
+          }
 
           const waGatewayRes = await sendWhatsAppViaGateway({
             to: phone,
@@ -2821,9 +2985,11 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             appointmentTime: apt.startTime,
             actType: apt.actType,
             clinicName: currentSettings?.clinicName,
+            templateMode: options?.templateMode ?? smsCfg.whatsappTemplateMode,
+            templateName: options?.templateName ?? (smsCfg.whatsappTemplateName || undefined),
+            templateLang: options?.templateLang ?? (smsCfg.whatsappTemplateLang || undefined),
+            templateNoParams: options?.templateNoParams ?? smsCfg.whatsappTemplateNoParams,
           });
-
-          const reason = `Rappel WhatsApp · RDV ${apt.startTime} (${apt.actType})`.slice(0, 155);
 
           if (!waGatewayRes.ok) {
             await saveRecord(
@@ -2855,6 +3021,10 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             triggerExternalActionLink(targetUrl, true);
           }
 
+          const providerMessageId = waGatewayRes.delivered
+            ? (waGatewayRes.providerId || `wa-api-${Date.now()}`).slice(0, 140)
+            : undefined;
+
           await saveRecord(
             'recalls',
             generateSafeId('wa'),
@@ -2867,7 +3037,8 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               dueDate: (apt.date || '').slice(0, 20),
               channel: 'WhatsApp',
               status: 'Envoyé',
-              deliveryStatus: waGatewayRes.delivered ? 'Délivré' : 'Non envoyé',
+              deliveryStatus: waGatewayRes.delivered ? 'Envoyé' : 'Non envoyé',
+              ...(providerMessageId ? { providerMessageId } : {}),
               lastSentAt: nowIso,
               notes: buildRecallSmsNotes(apt.id, message),
               createdBy: user.uid,
@@ -2945,8 +3116,11 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (!user || !staffProfile?.active) return false;
       if (actualRole === 'assistant') return false;
 
-      const { clinicSettings: currentSettings, patients: currentPatients } =
-        latestSmsStateRef.current;
+      const {
+        clinicSettings: currentSettings,
+        patients: currentPatients,
+        gatewayCapabilities: currentGatewayCaps,
+      } = latestSmsStateRef.current;
       const effectiveChannel = channelOverride || recall.channel || 'SMS';
       const linkedPatient = currentPatients.find((p) => p.id === recall.patientId);
       const phone = (recall.patientPhone || linkedPatient?.phone || '').trim().slice(0, 40);
@@ -2955,7 +3129,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
 
       const clinicName = currentSettings?.clinicName || 'Cabinet Dentaire Dr. Sara Bchi';
-      const clinicPhone = currentSettings?.phone || '+212 532 101 351';
+      const clinicPhone = currentSettings?.phone || '+212603710593';
       const existingNote = stripRecallAppointmentTag(recall.notes);
       const fallbackMessage =
         existingNote ||
@@ -2964,6 +3138,15 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const nowIso = new Date().toISOString().slice(0, 38);
 
       if (effectiveChannel === 'SMS') {
+        const nativeSmsUri = buildSmsUri(phone, fallbackMessage);
+        if (!nativeSmsUri) {
+          throw new Error('Numéro de téléphone invalide pour envoyer un SMS.');
+        }
+        const useNativeSmsTest = !currentGatewayCaps.smsConfigured;
+        if (useNativeSmsTest) {
+          triggerExternalActionLink(nativeSmsUri, false);
+        }
+
         const gatewayRes = await sendSmsViaGateway({
           to: phone,
           message: fallbackMessage,
@@ -2971,7 +3154,8 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           clinicName,
         });
 
-        const deliveryStatus: 'Non envoyé' | 'Délivré' | 'Échec' = !gatewayRes.ok
+        const effectiveOk = useNativeSmsTest ? true : gatewayRes.ok;
+        const deliveryStatus: 'Non envoyé' | 'Délivré' | 'Échec' = !effectiveOk
           ? 'Échec'
           : gatewayRes.delivered
           ? 'Délivré'
@@ -2979,12 +3163,12 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
         await saveRecord('recalls', recall.id, {
           channel: 'SMS',
-          status: gatewayRes.ok ? 'Envoyé' : 'À faire',
+          status: effectiveOk ? 'Envoyé' : 'À faire',
           deliveryStatus,
           lastSentAt: nowIso,
         });
 
-        if (!gatewayRes.ok) {
+        if (!effectiveOk) {
           throw new Error(gatewayRes.error || "Échec d'envoi sur la passerelle SMS.");
         }
         return true;
@@ -2995,6 +3179,18 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (!waUrl) {
           throw new Error('Numéro de téléphone invalide pour WhatsApp.');
         }
+
+        if (!currentGatewayCaps.whatsappConfigured) {
+          triggerExternalActionLink(waUrl, true);
+          await saveRecord('recalls', recall.id, {
+            channel: 'WhatsApp',
+            status: 'Envoyé',
+            deliveryStatus: 'Non envoyé',
+            lastSentAt: nowIso,
+          });
+          return true;
+        }
+
         const waGatewayRes = await sendWhatsAppViaGateway({
           to: phone,
           message: fallbackMessage,
@@ -3015,10 +3211,14 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (!waGatewayRes.delivered) {
           triggerExternalActionLink(waGatewayRes.waUrl || waUrl, true);
         }
+        const providerMessageId = waGatewayRes.delivered
+          ? (waGatewayRes.providerId || `wa-api-${Date.now()}`).slice(0, 140)
+          : undefined;
         await saveRecord('recalls', recall.id, {
           channel: 'WhatsApp',
           status: 'Envoyé',
-          deliveryStatus: waGatewayRes.delivered ? 'Délivré' : 'Non envoyé',
+          deliveryStatus: waGatewayRes.delivered ? 'Envoyé' : 'Non envoyé',
+          ...(providerMessageId ? { providerMessageId } : {}),
           lastSentAt: nowIso,
         });
         return true;
@@ -3039,6 +3239,198 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return true;
     },
     [user, staffProfile, actualRole, saveRecord]
+  );
+
+  const contactPatientDirect = useCallback(
+    async (
+      patient: Patient,
+      channel: 'SMS' | 'WhatsApp' | 'Appel',
+      customMessage?: string
+    ): Promise<boolean> => {
+      if (!user || !staffProfile?.active) return false;
+      if (actualRole === 'assistant') {
+        throw new Error("Votre rôle actuel ne permet pas d'envoyer des rappels patient.");
+      }
+
+      const phone = (patient.phone || '').trim().slice(0, 40);
+      if (!phone) {
+        throw new Error('Aucun numéro de téléphone enregistré pour ce patient.');
+      }
+
+      const { clinicSettings: currentSettings, gatewayCapabilities: currentGatewayCaps } =
+        latestSmsStateRef.current;
+      const clinicName = currentSettings?.clinicName || 'Cabinet Dentaire Dr. Sara Bchi';
+      const clinicPhone = currentSettings?.phone || '+212603710593';
+      const patientFullName =
+        (patient.fullName || `${patient.firstName} ${patient.lastName}`.trim() || 'Patient').slice(0, 145);
+      const message = (
+        customMessage?.trim() ||
+        `Bonjour ${patientFullName}, message du ${clinicName}. Pour toute question ou prise de rendez-vous, contactez-nous au ${clinicPhone}.`
+      ).slice(0, 900);
+      const nowIso = new Date().toISOString().slice(0, 38);
+      const today = todayISO();
+
+      if (channel === 'WhatsApp') {
+        const waUrl = buildWhatsAppUrl(phone, message);
+        if (!waUrl) {
+          throw new Error('Numéro de téléphone invalide pour WhatsApp.');
+        }
+
+        let deliveredViaApi = false;
+        let providerMessageId: string | undefined;
+        if (!currentGatewayCaps.whatsappConfigured) {
+          triggerExternalActionLink(waUrl, true);
+        } else {
+          const waGatewayRes = await sendWhatsAppViaGateway({
+            to: phone,
+            message,
+            patientName: patientFullName,
+            clinicName,
+          });
+          if (!waGatewayRes.ok) {
+            throw new Error(waGatewayRes.error || "Échec d'envoi via l'API WhatsApp Business.");
+          }
+          deliveredViaApi = waGatewayRes.delivered;
+          if (deliveredViaApi) {
+            providerMessageId = (waGatewayRes.providerId || `wa-api-${Date.now()}`).slice(0, 140);
+          }
+          if (!waGatewayRes.delivered) {
+            triggerExternalActionLink(waGatewayRes.waUrl || waUrl, true);
+          }
+        }
+
+        await saveRecord(
+          'recalls',
+          generateSafeId('wa'),
+          {
+            patientId: patient.id,
+            patientName: patientFullName,
+            patientPhone: phone,
+            practitionerId:
+              actualRole === 'collaborateur'
+                ? user.uid
+                : patient.assignedPractitionerId || user.uid,
+            reason: 'Contact direct WhatsApp patient',
+            dueDate: today,
+            channel: 'WhatsApp',
+            status: 'Envoyé',
+            deliveryStatus: deliveredViaApi ? 'Envoyé' : 'Non envoyé',
+            ...(providerMessageId ? { providerMessageId } : {}),
+            lastSentAt: nowIso,
+            notes: message.slice(0, 290),
+            createdBy: user.uid,
+          },
+          true
+        );
+
+        logActivity({
+          category: 'patient',
+          title: deliveredViaApi
+            ? `WhatsApp Business envoyé à ${patientFullName}`
+            : `WhatsApp ouvert pour ${patientFullName}`,
+          detail: `Tél ${phone} · ${message.slice(0, 120)}`,
+          section: 'patients',
+          patientId: patient.id,
+        });
+        return true;
+      }
+
+      if (channel === 'SMS') {
+        const smsUri = buildSmsUri(phone, message);
+        if (!smsUri) {
+          throw new Error('Numéro de téléphone invalide pour envoyer un SMS.');
+        }
+        const useNativeSmsTest = !currentGatewayCaps.smsConfigured;
+        if (useNativeSmsTest) {
+          triggerExternalActionLink(smsUri, false);
+        }
+
+        const gatewayRes = await sendSmsViaGateway({
+          to: phone,
+          message,
+          patientName: patientFullName,
+          clinicName,
+        });
+        const effectiveOk = useNativeSmsTest ? true : gatewayRes.ok;
+        if (!effectiveOk) {
+          throw new Error(gatewayRes.error || "Échec d'envoi sur la passerelle SMS.");
+        }
+
+        await saveRecord(
+          'recalls',
+          generateSafeId('sms'),
+          {
+            patientId: patient.id,
+            patientName: patientFullName,
+            patientPhone: phone,
+            practitionerId:
+              actualRole === 'collaborateur'
+                ? user.uid
+                : patient.assignedPractitionerId || user.uid,
+            reason: 'Contact direct SMS patient',
+            dueDate: today,
+            channel: 'SMS',
+            status: 'Envoyé',
+            deliveryStatus: gatewayRes.delivered ? 'Délivré' : 'Non envoyé',
+            lastSentAt: nowIso,
+            notes: message.slice(0, 290),
+            createdBy: user.uid,
+          },
+          true
+        );
+
+        logActivity({
+          category: 'patient',
+          title: gatewayRes.delivered
+            ? `SMS réel envoyé à ${patientFullName}`
+            : `Messages (SMS) ouvert pour ${patientFullName}`,
+          detail: `Tél ${phone} · ${message.slice(0, 120)}`,
+          section: 'patients',
+          patientId: patient.id,
+        });
+        return true;
+      }
+
+      // Appel
+      const telUri = buildTelUri(phone);
+      if (!telUri) {
+        throw new Error("Numéro de téléphone invalide pour lancer l'appel.");
+      }
+      triggerExternalActionLink(telUri, false);
+
+      await saveRecord(
+        'recalls',
+        generateSafeId('call'),
+        {
+          patientId: patient.id,
+          patientName: patientFullName,
+          patientPhone: phone,
+          practitionerId:
+            actualRole === 'collaborateur'
+              ? user.uid
+              : patient.assignedPractitionerId || user.uid,
+          reason: 'Appel direct dossier patient',
+          dueDate: today,
+          channel: 'Appel',
+          status: 'Envoyé',
+          deliveryStatus: 'Délivré',
+          lastSentAt: nowIso,
+          notes: `Appel téléphonique initié vers ${phone}.`,
+          createdBy: user.uid,
+        },
+        true
+      );
+
+      logActivity({
+        category: 'patient',
+        title: `Appel initié vers ${patientFullName}`,
+        detail: `Tél ${phone}`,
+        section: 'patients',
+        patientId: patient.id,
+      });
+      return true;
+    },
+    [user, staffProfile, actualRole, saveRecord, logActivity]
   );
 
   const runDueSmsReminders = useCallback(
@@ -3163,9 +3555,12 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       fetchClinicalNotesForExport,
       favoritePatientIds,
       toggleFavoritePatient,
+      gatewayCapabilities,
+      refreshGatewayCapabilities,
       sendAppointmentReminder,
       sendAppointmentSmsReminder,
       dispatchRecallNotification,
+      contactPatientDirect,
       runDueSmsReminders,
       activityLogs,
       logActivity,
@@ -3235,9 +3630,12 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       fetchClinicalNotesForExport,
       favoritePatientIds,
       toggleFavoritePatient,
+      gatewayCapabilities,
+      refreshGatewayCapabilities,
       sendAppointmentReminder,
       sendAppointmentSmsReminder,
       dispatchRecallNotification,
+      contactPatientDirect,
       runDueSmsReminders,
       activityLogs,
       logActivity,

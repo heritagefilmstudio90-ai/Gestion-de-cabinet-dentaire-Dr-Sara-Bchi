@@ -1,11 +1,86 @@
 import { formatDateFR } from './formatters';
 import { Appointment, ClinicSettings, SmsReminderSettings } from '../types/dental';
 
+export interface ReminderTemplatePreset {
+  id: string;
+  label: string;
+  description: string;
+  content: string;
+}
+
+export const REMINDER_TEMPLATE_PRESETS: ReminderTemplatePreset[] = [
+  {
+    id: 'standard_24h',
+    label: 'Rappel RDV standard (24h)',
+    description: 'Date, heure, acte et téléphone du cabinet',
+    content:
+      'Bonjour {patient}, rappel de votre RDV au {cabinet} le {date} à {heure} ({acte}). Tél : {tel}',
+  },
+  {
+    id: 'confirmation_accueil',
+    label: 'Confirmation & accueil praticien',
+    description: 'Mentionne le praticien et invite à prévenir en cas d’empêchement',
+    content:
+      'Bonjour {patient}, {praticien} vous attend le {date} à {heure} pour : {acte}. En cas d’empêchement, prévenez-nous au {tel}. {cabinet}',
+  },
+  {
+    id: 'controle_semestriel',
+    label: 'Contrôle semestriel / Détartrage',
+    description: 'Relance périodique de prophylaxie et bilan',
+    content:
+      'Bonjour {patient}, il est temps de planifier votre contrôle semestriel au {cabinet}. Contactez-nous au {tel} pour réserver votre créneau.',
+  },
+  {
+    id: 'suivi_post_soin',
+    label: 'Suivi post-soin',
+    description: 'Message attentionné après chirurgie ou soin long',
+    content:
+      'Bonjour {patient}, suite à votre séance ({acte}) au {cabinet}, toute l’équipe reste disponible au {tel} si vous avez la moindre question.',
+  },
+];
+
+export interface MetaWhatsAppTemplatePreset {
+  name: string;
+  label: string;
+  lang: string;
+  noParams: boolean;
+  description: string;
+}
+
+export const META_TEMPLATE_PRESETS: MetaWhatsAppTemplatePreset[] = [
+  {
+    name: 'hello_world',
+    label: 'hello_world (Test officiel Meta)',
+    lang: 'en_US',
+    noParams: true,
+    description: 'Modèle de test pré-approuvé par défaut dans Meta for Developers (sans variable).',
+  },
+  {
+    name: 'rappel_rdv_cabinet',
+    label: 'rappel_rdv_cabinet (Rappel RDV 4 variables)',
+    lang: 'fr',
+    noParams: false,
+    description: 'Modèle cabinet avec {{1}} Patient, {{2}} Date, {{3}} Heure, {{4}} Acte.',
+  },
+  {
+    name: 'confirmation_rdv_fr',
+    label: 'confirmation_rdv_fr (Confirmation RDV 4 variables)',
+    lang: 'fr',
+    noParams: false,
+    description: 'Modèle de confirmation avec {{1}} Patient, {{2}} Date, {{3}} Heure, {{4}} Acte.',
+  },
+];
+
 export const DEFAULT_SMS_REMINDER_SETTINGS: SmsReminderSettings = {
   enabled: true,
   hoursBefore: 24,
-  template:
-    'Bonjour {patient}, rappel de votre RDV au {cabinet} le {date} à {heure} ({acte}). Tél : {tel}',
+  template: REMINDER_TEMPLATE_PRESETS[0].content,
+  whatsappTemplateMode: 'text',
+  whatsappTemplateName: '',
+  whatsappTemplateLang: 'fr',
+  whatsappTemplateNoParams: false,
+  whatsappPhoneNumberId: '',
+  whatsappGraphVersion: 'v25.0',
 };
 
 export function resolveSmsReminderSettings(
@@ -22,6 +97,25 @@ export function resolveSmsReminderSettings(
       raw?.template && raw.template.trim().length > 0
         ? raw.template
         : DEFAULT_SMS_REMINDER_SETTINGS.template,
+    whatsappTemplateMode:
+      raw?.whatsappTemplateMode === 'template' ? 'template' : 'text',
+    whatsappTemplateName:
+      typeof raw?.whatsappTemplateName === 'string'
+        ? raw.whatsappTemplateName.trim()
+        : '',
+    whatsappTemplateLang:
+      typeof raw?.whatsappTemplateLang === 'string' && raw.whatsappTemplateLang.trim()
+        ? raw.whatsappTemplateLang.trim()
+        : 'fr',
+    whatsappTemplateNoParams: Boolean(raw?.whatsappTemplateNoParams),
+    whatsappPhoneNumberId:
+      typeof raw?.whatsappPhoneNumberId === 'string'
+        ? raw.whatsappPhoneNumberId.trim()
+        : '',
+    whatsappGraphVersion:
+      typeof raw?.whatsappGraphVersion === 'string' && /^v\d+\.\d+$/.test(raw.whatsappGraphVersion.trim())
+        ? raw.whatsappGraphVersion.trim()
+        : 'v25.0',
   };
 }
 
@@ -61,7 +155,7 @@ export function formatSmsReminderMessage(
   clinicSettings?: ClinicSettings | null
 ): string {
   const clinicName = clinicSettings?.clinicName || 'Cabinet Dentaire Dr. Sara Bchi';
-  const clinicPhone = clinicSettings?.phone || '+212 532 101 351';
+  const clinicPhone = clinicSettings?.phone || '+212603710593';
   const formattedDate = formatDateFR(apt.date);
   return (template || DEFAULT_SMS_REMINDER_SETTINGS.template)
     .replace(/\{patient\}/gi, apt.patientName)
@@ -126,6 +220,9 @@ export function normalizePhoneForTelUri(rawPhone: string): string {
   if (/^0[567]\d{8}$/.test(trimmed)) {
     return `+212${trimmed.slice(1)}`;
   }
+  if (/^212[5-9]\d{8}$/.test(trimmed)) {
+    return `+${trimmed}`;
+  }
   if (trimmed.startsWith('+')) {
     return `+${trimmed.slice(1).replace(/\D/g, '')}`;
   }
@@ -136,6 +233,15 @@ export function buildWhatsAppUrl(rawPhone: string, message: string): string | nu
   const digits = normalizePhoneDigitsForWhatsApp(rawPhone);
   if (digits.length < 6) return null;
   return `https://wa.me/${digits}?text=${encodeURIComponent(message)}`;
+}
+
+export function buildSmsUri(rawPhone: string, message?: string): string | null {
+  const normalized = normalizePhoneForTelUri(rawPhone);
+  if (normalized.replace(/\D/g, '').length < 6) return null;
+  const cleanedMessage = (message || '').trim();
+  return cleanedMessage
+    ? `sms:${normalized}?body=${encodeURIComponent(cleanedMessage)}`
+    : `sms:${normalized}`;
 }
 
 export function buildTelUri(rawPhone: string): string | null {
