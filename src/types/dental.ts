@@ -179,6 +179,10 @@ export type ImagingCategory =
   | 'Téléradiographie'
   | 'Photo Avant'
   | 'Photo Après'
+  | 'Ordonnance'
+  | 'Rapport médical'
+  | 'Compte-rendu'
+  | 'Feuille de soins'
   | 'Document';
 
 export interface PatientImaging {
@@ -198,6 +202,7 @@ export interface ClinicalNote {
   id: string;
   patientId: string;
   date: string;
+  realizationDate?: string;
   practitionerId: string;
   practitionerName: string;
   tooth?: string;
@@ -207,9 +212,13 @@ export interface ClinicalNote {
   materials?: string;
   report?: string;
   amount: number;
+  status?: 'En attente' | 'En cours' | 'Fini' | string;
+  paidAmount?: number;
+  invoiceId?: string;
   billed: boolean;
   createdBy: string;
   createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export type AppointmentStatus =
@@ -342,6 +351,7 @@ export interface Invoice {
   practitionerId: string;
   practitionerName?: string;
   planId?: string;
+  actId?: string;
   issueDate: string;
   dueDate?: string;
   items: InvoiceItem[];
@@ -763,8 +773,8 @@ export function getPermissionsForRole(role: StaffRole | null | undefined): RoleP
         canManageBookingRequests: true,
         canEditPatientsIdentity: true,
         canEditOdontogramAndNotes: false, // Lecture seule historique
-        canAccessImaging: false,
-        canUploadImaging: false,
+        canAccessImaging: true,
+        canUploadImaging: true,
         canCreatePlansAndQuotes: true,
         canCreateInvoicesAndPayments: true,
         canViewFinancialTotals: true,
@@ -846,6 +856,7 @@ export interface PrintableDocumentPayload {
   paymentMethod?: string;
   prescriptions?: PrescriptionLine[];
   bodyText?: string;
+  imageDataUrl?: string;
   consentText?: string;
 }
 

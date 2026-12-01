@@ -150,3 +150,22 @@ export async function compressImageToDataUrl(file: File, maxDim = 1280, quality 
     reader.readAsDataURL(file);
   });
 }
+
+export function normalizeSearchText(value: string | undefined | null): string {
+  return (value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[-_']/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+export function matchesSearchTokens(haystack: string, query: string): boolean {
+  const normQuery = normalizeSearchText(query);
+  if (!normQuery) return true;
+  const normHay = normalizeSearchText(haystack);
+  const tokens = normQuery.split(' ').filter(Boolean);
+  return tokens.every((tok) => normHay.includes(tok));
+}
+

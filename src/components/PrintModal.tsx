@@ -208,6 +208,17 @@ export const PrintModal: React.FC = () => {
             </div>
           )}
 
+          {/* Scanned document / imaging image */}
+          {printableDoc.imageDataUrl && (
+            <div className="my-5 rounded-lg border border-slate-200 bg-slate-50/40 p-2 print:border-0 print:bg-white print:p-0">
+              <img
+                src={printableDoc.imageDataUrl}
+                alt={printableDoc.title}
+                className="mx-auto max-h-[720px] w-auto max-w-full object-contain rounded"
+              />
+            </div>
+          )}
+
           {/* Consent clause */}
           {printableDoc.consentText && (
             <div className="mt-8 rounded-lg border border-slate-300 p-4 text-xs text-slate-700 leading-relaxed">

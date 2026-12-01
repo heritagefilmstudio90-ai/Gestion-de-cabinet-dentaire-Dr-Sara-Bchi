@@ -102,7 +102,7 @@
   display: none;
 }
 
-@media (max-width: 767px) {
+@media (max-width: 767px), (hover: none) and (pointer: coarse) {
   input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
   select,
   textarea {
@@ -236,7 +236,13 @@
   .print-only {
     display: block !important;
   }
-  body {
+  html,
+  body,
+  #root {
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    display: block !important;
     background: #ffffff !important;
     color: #000000 !important;
   }

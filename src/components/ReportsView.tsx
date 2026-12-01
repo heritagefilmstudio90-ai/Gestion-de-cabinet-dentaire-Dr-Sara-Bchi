@@ -537,11 +537,17 @@ export const ReportsView: React.FC = () => {
       return { fileNum, name: full };
     };
 
-    // 1. Actes cliniques (actes.csv)
+    const promotedNoteIds = new Set(fetchedNotes.map((n) => n.id));
+
+    // 1. Actes cliniques (actes.csv — hors actes déjà promus dans Firestore)
     for (const act of clinicalActs) {
+      if (promotedNoteIds.has(act.id)) continue;
       const dateVal = (act.realizationDate || act.date || '').slice(0, 10);
       if (filterByPeriod && !dateVal.startsWith(selectedMonth)) continue;
       const { fileNum, name } = resolvePatientLabel(act.patientId, act.patientName, act.patientFileNumber);
+      const priceVal = Number(act.price || 0);
+      const paidVal = Math.min(priceVal, Math.max(0, Number(act.receivedAmount || 0)));
+      const remVal = Math.max(0, priceVal - paidVal);
       collected.push({
         sortDate: dateVal,
         cells: [
@@ -554,9 +560,9 @@ export const ReportsView: React.FC = () => {
           act.actName || '',
           '',
           act.practitionerName || staffNameById.get(act.practitionerId) || '',
-          Number(act.price || 0),
-          Number(act.receivedAmount || 0),
-          Number(act.remainingAmount || 0),
+          priceVal,
+          paidVal,
+          remVal,
           act.status || 'En attente',
         ],
       });
@@ -579,6 +585,21 @@ export const ReportsView: React.FC = () => {
         .filter(Boolean)
         .join(' · ');
       const amountVal = Number(note.amount || 0);
+      const paidVal =
+        typeof note.paidAmount === 'number'
+          ? Math.min(amountVal, Math.max(0, Number(note.paidAmount)))
+          : note.billed
+          ? amountVal
+          : 0;
+      const remainingVal = Math.max(0, amountVal - paidVal);
+      const statusLabel =
+        remainingVal <= 0.01 && amountVal > 0 && paidVal > 0
+          ? 'Payé'
+          : paidVal > 0
+          ? 'Partiel'
+          : note.billed
+          ? 'Facturé'
+          : note.status || 'Non facturé';
       collected.push({
         sortDate: dateVal,
         cells: [
@@ -592,9 +613,9 @@ export const ReportsView: React.FC = () => {
           details,
           note.practitionerName || staffNameById.get(note.practitionerId) || '',
           amountVal,
-          note.billed ? amountVal : 0,
-          note.billed ? 0 : amountVal,
-          note.billed ? 'Facturé' : 'Non facturé',
+          paidVal,
+          remainingVal,
+          statusLabel,
         ],
       });
     }

@@ -10,6 +10,7 @@ import {
   Clock,
   Contrast,
   Copy,
+  CreditCard,
   Download,
   FileText,
   Lock,
@@ -20,10 +21,12 @@ import {
   Plus,
   Printer,
   RefreshCw,
+  ScanLine,
   Search,
   Send,
   Settings,
   Sliders,
+  Trash2,
   Upload,
   X,
   ZoomIn,
@@ -31,10 +34,12 @@ import {
 } from 'lucide-react';
 import {
   collection,
+  deleteDoc,
   doc,
   query,
   serverTimestamp,
   setDoc,
+  updateDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
@@ -47,10 +52,12 @@ import {
   subscribeFirestoreQuery,
 } from '../lib/firebase';
 import {
+  addDaysISO,
   exportToCsv,
   formatDateFR,
   formatMAD,
   generateSafeId,
+  matchesSearchTokens,
   todayISO,
 } from '../lib/formatters';
 import { compressFileToSafeDataUrl } from '../lib/imageCompression';
@@ -69,9 +76,12 @@ import {
   DentitionMode,
   ImagingCategory,
   InsuranceType,
+  Invoice,
+  InvoiceStatus,
   MedicalDocument,
   Patient,
   PatientImaging,
+  PaymentMethod,
   Recall,
   ToothRecord,
   TreatmentPlan,
@@ -83,6 +93,7 @@ import { PatientTimeline } from './PatientTimeline';
 import { ImagingComparePanel } from './ImagingComparePanel';
 import { PatientDebtWaterfall } from './PatientDebtWaterfall';
 import { QuickImagingCaptureModal } from './QuickImagingCaptureModal';
+import { ConfirmActionModal } from './ConfirmActionModal';
 import { AccessDeniedView } from './AccessDeniedView';
 
 function getPatientAge(birthDate?: string): number | null {
@@ -121,7 +132,15 @@ function getPatientAge(birthDate?: string): number | null {
   return age >= 0 ? age : null;
 }
 
-export const PatientsView: React.FC = () => {
+export interface PatientsViewProps {
+  embeddedPatientId?: string | null;
+  onCloseEmbedded?: () => void;
+}
+
+export const PatientsView: React.FC<PatientsViewProps> = ({
+  embeddedPatientId,
+  onCloseEmbedded,
+}) => {
   const {
     user,
     actualRole,
@@ -143,7 +162,11 @@ export const PatientsView: React.FC = () => {
     setSelectedPatientId,
     permissions,
     ensureCsvPatientSynced,
+    ensureCsvInvoiceSynced,
+    upsertCsvClinicalActOverride,
+    markCsvClinicalActDeleted,
     saveRecord,
+    removeRecord,
     incrementCounter,
     setPrintableDoc,
     gatewayCapabilities,
@@ -173,11 +196,14 @@ export const PatientsView: React.FC = () => {
   const [waComposeError, setWaComposeError] = useState<string | null>(null);
   const [sendingWaCompose, setSendingWaCompose] = useState(false);
   const [showQuickCaptureModal, setShowQuickCaptureModal] = useState(false);
+  const [captureInitialMode, setCaptureInitialMode] = useState<'imaging' | 'document'>('imaging');
   const [annotateTargetImage, setAnnotateTargetImage] = useState<PatientImaging | null>(null);
   const [captureInitialCategory, setCaptureInitialCategory] = useState<ImagingCategory>('Photo Clinique');
   const [quoteTeeth, setQuoteTeeth] = useState<string[] | null>(null);
   const [savingPatient, setSavingPatient] = useState(false);
   const [savingNote, setSavingNote] = useState(false);
+  const [deletePatientTarget, setDeletePatientTarget] = useState<Patient | null>(null);
+  const [deletingPatient, setDeletingPatient] = useState(false);
 
   // Subcollections for currently selected patient
   const [imagingList, setImagingList] = useState<PatientImaging[]>([]);
@@ -211,10 +237,15 @@ export const PatientsView: React.FC = () => {
     alertSummary: '',
   });
 
-  // Clinical act modal
+  // Clinical act modal (create & edit)
   const [showNoteModal, setShowNoteModal] = useState(false);
   const [splitActPerTooth, setSplitActPerTooth] = useState(false);
+  const [editingActId, setEditingActId] = useState<string | null>(null);
+  const [editingActSource, setEditingActSource] = useState<'note' | 'csv' | null>(null);
+  const [editingActCreatedBy, setEditingActCreatedBy] = useState<string>('');
   const [noteForm, setNoteForm] = useState({
+    date: todayISO(),
+    realizationDate: todayISO(),
     tooth: '',
     faces: '',
     actName: actsCatalog[0]?.name || 'Consultation & Bilan complet',
@@ -222,10 +253,89 @@ export const PatientsView: React.FC = () => {
     materials: '',
     report: '',
     amount: actsCatalog[0]?.defaultPrice || 300,
+    status: 'En attente' as 'En attente' | 'En cours' | 'Fini',
+    practitionerId: '',
   });
+  const [actsSearch, setActsSearch] = useState('');
+  const [actsFilter, setActsFilter] = useState<'all' | 'unpaid' | 'unbilled'>('all');
+  const [busyActId, setBusyActId] = useState<string | null>(null);
+  const [deleteActTarget, setDeleteActTarget] = useState<{
+    id: string;
+    source: 'note' | 'csv';
+    isCsvOrigin: boolean;
+    actName: string;
+    date: string;
+    tooth: string;
+    price: number;
+    linkedInvoiceNumber?: string;
+  } | null>(null);
+  const [deletingAct, setDeletingAct] = useState(false);
+  const [payActTarget, setPayActTarget] = useState<{
+    id: string;
+    source: 'note' | 'csv';
+    actCode: string;
+    actName: string;
+    tooth: string;
+    faces: string;
+    date: string;
+    realizationDate: string;
+    practitionerId: string;
+    practitionerName: string;
+    materials: string;
+    report: string;
+    price: number;
+    receivedAmount: number;
+    remainingAmount: number;
+    status: string;
+    linkedInvoice: Invoice | null;
+    createdBy: string;
+  } | null>(null);
+  const [actPayForm, setActPayForm] = useState({
+    amount: 0,
+    method: 'Espèces' as PaymentMethod,
+    payerType: 'Patient' as 'Patient' | 'Mutuelle',
+    isAdvance: false,
+    date: todayISO(),
+    chequeNumber: '',
+    bankName: '',
+    chequeDepositDate: todayISO(),
+    notes: '',
+    printReceiptAfter: false,
+  });
+  const [savingActPayment, setSavingActPayment] = useState(false);
 
-  // Imaging diagnostic viewer state
+  // Imaging & scanned documents state
   const [selectedImage, setSelectedImage] = useState<PatientImaging | null>(null);
+  const [imagingFilter, setImagingFilter] = useState<'all' | 'documents' | 'radios'>('all');
+  const [editImagingTarget, setEditImagingTarget] = useState<PatientImaging | null>(null);
+  const [editImagingForm, setEditImagingForm] = useState<{
+    title: string;
+    category: ImagingCategory;
+    toothRef: string;
+    notes: string;
+  }>({ title: '', category: 'Document', toothRef: '', notes: '' });
+  const [savingImagingEdit, setSavingImagingEdit] = useState(false);
+  const [deleteImagingTarget, setDeleteImagingTarget] = useState<PatientImaging | null>(null);
+  const [deletingImaging, setDeletingImaging] = useState(false);
+  const [confirmFinishActTarget, setConfirmFinishActTarget] = useState<{
+    id: string;
+    source: 'note' | 'csv';
+    actCode: string;
+    actName: string;
+    tooth: string;
+    faces: string;
+    date: string;
+    realizationDate: string;
+    practitionerId: string;
+    practitionerName: string;
+    materials: string;
+    report: string;
+    price: number;
+    receivedAmount: number;
+    remainingAmount: number;
+    linkedInvoice: Invoice | null;
+  } | null>(null);
+  const [confirmingFinishAct, setConfirmingFinishAct] = useState(false);
   const [brightness, setBrightness] = useState(100);
   const [contrast, setContrast] = useState(100);
   const [zoom, setZoom] = useState(1);
@@ -235,11 +345,23 @@ export const PatientsView: React.FC = () => {
   const [uploadCategory, setUploadCategory] = useState<ImagingCategory>('Panoramique');
   const [uploadToothRef, setUploadToothRef] = useState('');
 
+  const isEmbedded = Boolean(onCloseEmbedded || embeddedPatientId !== undefined);
+  const effectivePatientId =
+    embeddedPatientId !== undefined ? embeddedPatientId : selectedPatientId;
+
   const selectedPatient = useMemo(
-    () => patients.find((p) => p.id === selectedPatientId) || null,
-    [patients, selectedPatientId]
+    () => patients.find((p) => p.id === effectivePatientId) || null,
+    [patients, effectivePatientId]
   );
   const selectedPatientIdValue = selectedPatient?.id || '';
+
+  const closeSelectedPatient = () => {
+    if (onCloseEmbedded) {
+      onCloseEmbedded();
+    } else {
+      setSelectedPatientId(null);
+    }
+  };
 
   const openWaComposeModal = () => {
     if (!selectedPatient || !permissions.canManageRecalls) return;
@@ -323,7 +445,7 @@ export const PatientsView: React.FC = () => {
   };
 
   useEffect(() => {
-    if (actsCatalog.length > 0 && !actsCatalog.some((a) => a.name === noteForm.actName)) {
+    if (!editingActId && !noteForm.actName.trim() && actsCatalog.length > 0) {
       setNoteForm((prev) => ({
         ...prev,
         actName: actsCatalog[0].name,
@@ -331,7 +453,7 @@ export const PatientsView: React.FC = () => {
         amount: actsCatalog[0].defaultPrice,
       }));
     }
-  }, [actsCatalog, noteForm.actName]);
+  }, [actsCatalog, editingActId, noteForm.actName]);
 
   useEffect(() => {
     setSelectedImage(null);
@@ -339,6 +461,8 @@ export const PatientsView: React.FC = () => {
     setCompareRightId('');
     setShowQuickCaptureModal(false);
     setAnnotateTargetImage(null);
+    setEditImagingTarget(null);
+    setDeleteImagingTarget(null);
     if (!selectedPatientIdValue) {
       setImagingList([]);
       setClinicalNotes([]);
@@ -347,7 +471,7 @@ export const PatientsView: React.FC = () => {
 
     const unsubs: Array<() => void> = [];
 
-    if (permissions.canUploadImaging || permissions.canEditOdontogramAndNotes) {
+    if (permissions.canAccessImaging || permissions.canUploadImaging || permissions.canEditOdontogramAndNotes) {
       unsubs.push(
         subscribeFirestoreQuery(
           query(
@@ -407,9 +531,8 @@ export const PatientsView: React.FC = () => {
         if (ageGroupFilter === 'unknown' && age !== null) return false;
       }
       if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        const hay = `${p.fullName || ''} ${p.firstName} ${p.lastName} ${p.fileNumber} ${p.phone} ${p.cin || ''} ${p.insuranceNumber || ''} ${p.referralSource || ''} ${p.gender || ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+        const hay = `${p.fullName || ''} ${p.firstName} ${p.lastName} ${p.fileNumber} ${p.phone} ${p.cin || ''} ${p.insuranceNumber || ''} ${p.referralSource || ''} ${p.gender || ''}`;
+        if (!matchesSearchTokens(hay, searchQuery)) return false;
       }
       return true;
     });
@@ -625,12 +748,37 @@ export const PatientsView: React.FC = () => {
                 .forEach((inv) => {
                   syncTasks.push(saveRecord('invoices', inv.id, { patientName: nextFullName }, false));
                 });
+              payments
+                .filter((pay) => pay.patientId === editingPatient.id)
+                .forEach((pay) => {
+                  syncTasks.push(saveRecord('payments', pay.id, { patientName: nextFullName }, false));
+                });
               labOrders
                 .filter((lo) => lo.patientId === editingPatient.id)
                 .forEach((lo) => {
                   syncTasks.push(saveRecord('labOrders', lo.id, { patientName: nextFullName }, false));
                 });
+              medicalDocuments
+                .filter((md) => md.patientId === editingPatient.id)
+                .forEach((md) => {
+                  syncTasks.push(saveRecord('medicalDocuments', md.id, { patientName: nextFullName }, false));
+                });
             }
+            recalls
+              .filter((r) => r.patientId === editingPatient.id)
+              .forEach((r) => {
+                syncTasks.push(
+                  saveRecord(
+                    'recalls',
+                    r.id,
+                    {
+                      ...(nameChanged ? { patientName: nextFullName } : {}),
+                      ...(phoneChanged ? { patientPhone: nextPhone } : {}),
+                    },
+                    false
+                  )
+                );
+              });
             if (syncTasks.length > 0) {
               await Promise.all(syncTasks);
             }
@@ -754,11 +902,150 @@ export const PatientsView: React.FC = () => {
     const safeActName = noteForm.actName.trim().slice(0, 150) || 'Acte clinique';
     const safeMaterials = noteForm.materials.trim().slice(0, 200);
     const safeAmount = Math.max(0, Number(noteForm.amount) || 0);
-    const practitionerName = (staffProfile?.displayName || 'Praticien').slice(0, 120);
+    const safeDate = (noteForm.date || todayISO()).trim().slice(0, 30) || todayISO();
+    const safeRealizationDate = (noteForm.realizationDate || '').trim().slice(0, 30);
+    const safeStatus: 'En attente' | 'En cours' | 'Fini' =
+      noteForm.status === 'Fini' || noteForm.status === 'En cours' ? noteForm.status : 'En attente';
+    const targetPracId =
+      actualRole === 'titulaire' && noteForm.practitionerId
+        ? noteForm.practitionerId
+        : user.uid;
+    const practitionerName = (
+      staffList.find((s) => s.uid === targetPracId || s.id === targetPracId)?.displayName ||
+      staffProfile?.displayName ||
+      'Praticien'
+    ).slice(0, 120);
 
     setSavingNote(true);
     try {
       await ensureCsvPatientSynced(selectedPatient.id);
+
+      if (editingActId && editingActSource) {
+        let toothField = rawTooth.slice(0, 20);
+        let reportField = noteForm.report.trim().slice(0, 1000);
+        if (rawTooth.length > 20) {
+          toothField = rawTooth.slice(0, 20);
+          reportField = `[Dents : ${rawTooth}] ${reportField}`.trim().slice(0, 1000);
+        }
+        const noteRef = doc(db, 'patients', selectedPatient.id, 'clinicalNotes', editingActId);
+        const existingUnified = unifiedPatientActs.find((a) => a.id === editingActId);
+
+        if (editingActSource === 'note') {
+          const updatePayload: Record<string, unknown> = {
+            date: safeDate,
+            realizationDate: safeRealizationDate,
+            tooth: toothField,
+            faces: safeFaces,
+            actCode: safeActCode,
+            actName: safeActName,
+            materials: safeMaterials,
+            report: reportField,
+            amount: safeAmount,
+            status: safeStatus,
+            updatedAt: serverTimestamp(),
+          };
+          if (actualRole === 'titulaire') {
+            updatePayload.practitionerId = targetPracId;
+            updatePayload.practitionerName = practitionerName;
+          }
+          await updateDoc(noteRef, updatePayload);
+        } else {
+          // Promote CSV act into Firestore clinicalNotes on edit
+          const preservedReceived = existingUnified?.receivedAmount || 0;
+          await setDoc(noteRef, {
+            patientId: selectedPatient.id,
+            date: safeDate,
+            realizationDate: safeRealizationDate,
+            practitionerId: targetPracId,
+            practitionerName,
+            tooth: toothField,
+            faces: safeFaces,
+            actCode: safeActCode,
+            actName: safeActName,
+            materials: safeMaterials,
+            report: reportField,
+            amount: safeAmount,
+            status: safeStatus,
+            paidAmount: preservedReceived,
+            billed: Boolean(existingUnified?.billed),
+            ...(existingUnified?.linkedInvoice ? { invoiceId: existingUnified.linkedInvoice.id } : {}),
+            createdBy: user.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          upsertCsvClinicalActOverride({
+            id: editingActId,
+            date: safeDate,
+            realizationDate: safeRealizationDate,
+            patientId: selectedPatient.id,
+            patientFileNumber: selectedPatient.fileNumber,
+            patientName:
+              selectedPatient.fullName || `${selectedPatient.firstName} ${selectedPatient.lastName}`.trim(),
+            actName: safeActName,
+            teeth: rawTooth,
+            price: safeAmount,
+            receivedAmount: preservedReceived,
+            remainingAmount: Math.max(0, safeAmount - preservedReceived),
+            practitionerId: targetPracId,
+            practitionerName,
+            status: safeStatus,
+            isCsvArchive: true,
+          });
+        }
+
+        // Sync single-act linked invoice if editable by Titulaire
+        if (
+          actualRole === 'titulaire' &&
+          existingUnified?.linkedInvoice &&
+          existingUnified.linkedInvoice.actId === editingActId &&
+          existingUnified.linkedInvoice.status !== 'Annulée'
+        ) {
+          const inv = existingUnified.linkedInvoice;
+          const nextInsShare = Math.round((safeAmount * Number(selectedPatient.coverageRate || 0)) / 100);
+          const nextPatShare = Math.max(0, safeAmount - nextInsShare);
+          const totalPaid = Number(inv.paidAmount || 0) + Number(inv.insurancePaidAmount || 0);
+          const nextInvStatus: InvoiceStatus =
+            totalPaid >= safeAmount - 0.01 && safeAmount > 0
+              ? 'Payée'
+              : totalPaid > 0.01
+              ? 'Partiellement payée'
+              : 'Émise';
+          await saveRecord(
+            'invoices',
+            inv.id,
+            {
+              items: [
+                {
+                  actCode: safeActCode,
+                  actName: safeActName,
+                  tooth: toothField,
+                  quantity: 1,
+                  unitPrice: safeAmount,
+                  total: safeAmount,
+                },
+              ],
+              totalAmount: safeAmount,
+              insuranceShare: nextInsShare,
+              patientShare: nextPatShare,
+              status: nextInvStatus,
+            },
+            false
+          );
+        }
+
+        void logActivity({
+          category: 'clinique',
+          title: `Acte clinique modifié : ${selectedPatient.firstName} ${selectedPatient.lastName}`,
+          detail: `${safeActName}${toothField ? ` · Dent ${toothField}` : ''} · ${formatMAD(safeAmount)}`,
+          section: 'patients',
+          patientId: selectedPatient.id,
+        });
+        setShowNoteModal(false);
+        setEditingActId(null);
+        setEditingActSource(null);
+        showToast('Acte clinique mis à jour.', 'success');
+        return;
+      }
 
       if (splitActPerTooth && parsedTeeth.length > 1) {
         const batch = writeBatch(db);
@@ -767,8 +1054,9 @@ export const PatientsView: React.FC = () => {
           const noteId = generateSafeId('note');
           batch.set(doc(db, 'patients', selectedPatient.id, 'clinicalNotes', noteId), {
             patientId: selectedPatient.id,
-            date: todayISO(),
-            practitionerId: user.uid,
+            date: safeDate,
+            realizationDate: safeRealizationDate,
+            practitionerId: targetPracId,
             practitionerName,
             tooth: toothId.slice(0, 20),
             faces: safeFaces,
@@ -777,6 +1065,8 @@ export const PatientsView: React.FC = () => {
             materials: safeMaterials,
             report: safeReport,
             amount: safeAmount,
+            status: safeStatus,
+            paidAmount: 0,
             billed: false,
             createdBy: user.uid,
             createdAt: serverTimestamp(),
@@ -811,8 +1101,9 @@ export const PatientsView: React.FC = () => {
 
       await setDoc(doc(db, 'patients', selectedPatient.id, 'clinicalNotes', noteId), {
         patientId: selectedPatient.id,
-        date: todayISO(),
-        practitionerId: user.uid,
+        date: safeDate,
+        realizationDate: safeRealizationDate,
+        practitionerId: targetPracId,
         practitionerName,
         tooth: toothField,
         faces: safeFaces,
@@ -821,6 +1112,8 @@ export const PatientsView: React.FC = () => {
         materials: safeMaterials,
         report: reportField.slice(0, 1000),
         amount: safeAmount,
+        status: safeStatus,
+        paidAmount: 0,
         billed: false,
         createdBy: user.uid,
         createdAt: serverTimestamp(),
@@ -836,10 +1129,13 @@ export const PatientsView: React.FC = () => {
       setSplitActPerTooth(false);
       showToast('Acte clinique ajouté au dossier.', 'success');
     } catch (error) {
-      showToast("Impossible d'enregistrer l'acte clinique.", 'error');
+      showToast(
+        error instanceof Error ? error.message : "Impossible d'enregistrer l'acte clinique.",
+        'error'
+      );
       reportFirestoreListenerError(
         error,
-        OperationType.CREATE,
+        editingActId ? OperationType.UPDATE : OperationType.CREATE,
         `patients/${selectedPatient.id}/clinicalNotes`
       );
     } finally {
@@ -890,6 +1186,117 @@ export const PatientsView: React.FC = () => {
     e.target.value = '';
   };
 
+  const handleConfirmDeletePatient = async () => {
+    if (!deletePatientTarget || deletingPatient) return;
+    setDeletingPatient(true);
+    try {
+      await removeRecord('patients', deletePatientTarget.id);
+      if (effectivePatientId === deletePatientTarget.id) {
+        closeSelectedPatient();
+      }
+      void logActivity({
+        category: 'patient',
+        title: `Dossier patient supprimé`,
+        detail: `${deletePatientTarget.firstName} ${deletePatientTarget.lastName} (${deletePatientTarget.fileNumber})`,
+        section: 'patients',
+      });
+      setDeletePatientTarget(null);
+      showToast('Dossier patient supprimé.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Impossible de supprimer ce patient.', 'error');
+    } finally {
+      setDeletingPatient(false);
+    }
+  };
+
+  const handleSaveImagingEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedPatient || !editImagingTarget || savingImagingEdit) return;
+    if (!editImagingForm.title.trim()) {
+      showToast('Veuillez saisir un libellé pour le document.', 'error');
+      return;
+    }
+    setSavingImagingEdit(true);
+    try {
+      const cleanTitle = editImagingForm.title.trim().slice(0, 150);
+      const cleanTooth = editImagingForm.toothRef.trim().slice(0, 30);
+      const cleanNotes = editImagingForm.notes.trim().slice(0, 400);
+      await updateDoc(doc(db, 'patients', selectedPatient.id, 'imaging', editImagingTarget.id), {
+        title: cleanTitle,
+        category: editImagingForm.category,
+        toothRef: cleanTooth,
+        notes: cleanNotes,
+      });
+      if (selectedImage?.id === editImagingTarget.id) {
+        setSelectedImage({
+          ...selectedImage,
+          title: cleanTitle,
+          category: editImagingForm.category,
+          toothRef: cleanTooth || undefined,
+          notes: cleanNotes || undefined,
+        });
+      }
+      setEditImagingTarget(null);
+      showToast('Document / cliché mis à jour.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Impossible de modifier ce document.', 'error');
+      reportFirestoreListenerError(
+        err,
+        OperationType.UPDATE,
+        `patients/${selectedPatient.id}/imaging/${editImagingTarget.id}`
+      );
+    } finally {
+      setSavingImagingEdit(false);
+    }
+  };
+
+  const handleConfirmDeleteImaging = async () => {
+    if (!selectedPatient || !deleteImagingTarget || deletingImaging) return;
+    setDeletingImaging(true);
+    try {
+      await deleteDoc(doc(db, 'patients', selectedPatient.id, 'imaging', deleteImagingTarget.id));
+      if (selectedImage?.id === deleteImagingTarget.id) {
+        setSelectedImage(null);
+      }
+      void logActivity({
+        category: 'clinique',
+        title: `Document / cliché supprimé : ${selectedPatient.firstName} ${selectedPatient.lastName}`,
+        detail: `${deleteImagingTarget.category} · ${deleteImagingTarget.title}`,
+        section: 'patients',
+        patientId: selectedPatient.id,
+      });
+      setDeleteImagingTarget(null);
+      showToast('Document supprimé du dossier patient.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Impossible de supprimer ce document.', 'error');
+      reportFirestoreListenerError(
+        err,
+        OperationType.DELETE,
+        `patients/${selectedPatient.id}/imaging/${deleteImagingTarget.id}`
+      );
+    } finally {
+      setDeletingImaging(false);
+    }
+  };
+
+  const handlePrintImagingItem = (img: PatientImaging) => {
+    if (!selectedPatient) return;
+    setPrintableDoc({
+      kind: 'care-sheet',
+      title: img.title,
+      subtitle: `${img.category}${img.toothRef ? ` · Dent #${img.toothRef}` : ''}`,
+      date: img.date || todayISO(),
+      patientName: `${selectedPatient.firstName} ${selectedPatient.lastName}`,
+      patientCin: selectedPatient.cin,
+      patientPhone: selectedPatient.phone,
+      patientInsurance: `${selectedPatient.insuranceType} (${selectedPatient.coverageRate}%)`,
+      patientInsuranceNumber: selectedPatient.insuranceNumber,
+      practitionerName: staffProfile?.displayName || clinicSettings?.clinicName || 'Cabinet Dentaire',
+      bodyText: img.notes || undefined,
+      imageDataUrl: img.dataUrl,
+    });
+  };
+
   const patientPlans = useMemo(
     () => (selectedPatient ? treatmentPlans.filter((p) => p.patientId === selectedPatient.id) : []),
     [treatmentPlans, selectedPatient]
@@ -919,6 +1326,140 @@ export const PatientsView: React.FC = () => {
     () => (selectedPatient ? clinicalActs.filter((a) => a.patientId === selectedPatient.id) : []),
     [clinicalActs, selectedPatient]
   );
+
+  const visiblePatientCsvActs = useMemo(() => {
+    const noteIdSet = new Set(clinicalNotes.map((n) => n.id));
+    return patientClinicalActs.filter((a) => !noteIdSet.has(a.id));
+  }, [patientClinicalActs, clinicalNotes]);
+
+  const unifiedPatientActs = useMemo(() => {
+    if (!selectedPatient) return [];
+    const activePatInvoices = patientInvoices.filter((inv) => inv.status !== 'Annulée');
+
+    const resolveLinkage = (actId: string, noteInvoiceId?: string, baseReceived = 0, price = 0) => {
+      const linkedInvoice =
+        activePatInvoices.find(
+          (inv) => (noteInvoiceId && inv.id === noteInvoiceId) || inv.actId === actId
+        ) || null;
+      const directPaysSum = patientPayments
+        .filter((p) => p.actIdRef === actId || (linkedInvoice ? p.invoiceId === linkedInvoice.id : false))
+        .reduce((s, p) => s + Number(p.amount || 0), 0);
+      const invPaidSum = linkedInvoice
+        ? Number(linkedInvoice.paidAmount || 0) + Number(linkedInvoice.insurancePaidAmount || 0)
+        : 0;
+      const receivedAmount = Math.max(0, baseReceived, directPaysSum, invPaidSum);
+      const remainingAmount = Math.max(0, price - receivedAmount);
+      return { linkedInvoice, receivedAmount, remainingAmount };
+    };
+
+    const patientLabel =
+      selectedPatient.fullName || `${selectedPatient.firstName} ${selectedPatient.lastName}`.trim();
+
+    const fromNotes = clinicalNotes.map((n) => {
+      const price = Math.max(0, Number(n.amount || 0));
+      const { linkedInvoice, receivedAmount, remainingAmount } = resolveLinkage(
+        n.id,
+        n.invoiceId,
+        Number(n.paidAmount || 0),
+        price
+      );
+      const billed = Boolean(n.billed || linkedInvoice);
+      const computedStatus =
+        n.status ||
+        (billed && remainingAmount <= 0 && price > 0 ? 'Fini' : billed ? 'En cours' : 'En attente');
+      return {
+        id: n.id,
+        source: 'note' as const,
+        isCsvOrigin: n.id.startsWith('csv_act_'),
+        patientId: n.patientId,
+        patientFileNumber: selectedPatient.fileNumber,
+        patientName: patientLabel,
+        date: n.date || '',
+        realizationDate: n.realizationDate || '',
+        practitionerId: n.practitionerId,
+        practitionerName: n.practitionerName,
+        tooth: n.tooth || '',
+        faces: n.faces || '',
+        actCode: n.actCode || '',
+        actName: n.actName,
+        materials: n.materials || '',
+        report: n.report || '',
+        price,
+        receivedAmount,
+        remainingAmount,
+        status: computedStatus,
+        billed,
+        linkedInvoice,
+        createdBy: n.createdBy,
+      };
+    });
+
+    const fromCsv = visiblePatientCsvActs.map((act) => {
+      const price = Math.max(0, Number(act.price || 0));
+      const { linkedInvoice, receivedAmount, remainingAmount } = resolveLinkage(
+        act.id,
+        undefined,
+        Number(act.receivedAmount || 0),
+        price
+      );
+      return {
+        id: act.id,
+        source: 'csv' as const,
+        isCsvOrigin: true,
+        patientId: act.patientId,
+        patientFileNumber: act.patientFileNumber || selectedPatient.fileNumber,
+        patientName: act.patientName || patientLabel,
+        date: act.date || '',
+        realizationDate: act.realizationDate || '',
+        practitionerId: act.practitionerId,
+        practitionerName: act.practitionerName,
+        tooth: act.teeth || '',
+        faces: '',
+        actCode: '',
+        actName: act.actName,
+        materials: '',
+        report: '',
+        price,
+        receivedAmount,
+        remainingAmount,
+        status: act.status || 'En attente',
+        billed: Boolean(linkedInvoice),
+        linkedInvoice,
+        createdBy: act.practitionerId || user?.uid || '',
+      };
+    });
+
+    return [...fromNotes, ...fromCsv].sort((a, b) =>
+      (b.date || b.realizationDate || '').localeCompare(a.date || a.realizationDate || '')
+    );
+  }, [selectedPatient, clinicalNotes, visiblePatientCsvActs, patientInvoices, patientPayments, user]);
+
+  const filteredPatientActs = useMemo(() => {
+    const q = actsSearch.trim().toLowerCase();
+    return unifiedPatientActs.filter((act) => {
+      if (actsFilter === 'unpaid' && act.remainingAmount <= 0) return false;
+      if (actsFilter === 'unbilled' && act.billed) return false;
+      if (q) {
+        const hay = `${act.actName} ${act.actCode} ${act.tooth} ${act.practitionerName} ${act.materials} ${act.report} ${act.linkedInvoice?.invoiceNumber || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [unifiedPatientActs, actsSearch, actsFilter]);
+
+  const patientActsTotals = useMemo(
+    () =>
+      unifiedPatientActs.reduce(
+        (acc, a) => ({
+          price: acc.price + a.price,
+          received: acc.received + a.receivedAmount,
+          remaining: acc.remaining + a.remainingAmount,
+        }),
+        { price: 0, received: 0, remaining: 0 }
+      ),
+    [unifiedPatientActs]
+  );
+
   const invoiceDue = useMemo(
     () =>
       patientInvoices
@@ -926,10 +1467,19 @@ export const PatientsView: React.FC = () => {
         .reduce((sum, i) => sum + Math.max(0, i.patientShare - i.paidAmount), 0),
     [patientInvoices]
   );
-  const patientBalanceDue =
-    selectedPatient?.isCsvArchive && selectedPatient.remainingDue !== undefined
-      ? Math.max(invoiceDue, Number(selectedPatient.remainingDue))
-      : invoiceDue;
+  const patientBalanceDue = useMemo(() => {
+    if (!selectedPatient?.isCsvArchive || selectedPatient.remainingDue === undefined) {
+      return invoiceDue;
+    }
+    const postSnapshotPatientPayments = patientPayments
+      .filter((p) => !p.id.startsWith('csv_pay_') && p.payerType === 'Patient')
+      .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+    const adjustedCsvDue = Math.max(
+      0,
+      Number(selectedPatient.remainingDue) - postSnapshotPatientPayments
+    );
+    return Math.max(invoiceDue, adjustedCsvDue);
+  }, [selectedPatient, invoiceDue, patientPayments]);
 
   const patientReminderHistory = useMemo(() => {
     if (!selectedPatient) return [];
@@ -1205,6 +1755,633 @@ export const PatientsView: React.FC = () => {
     }
   };
 
+  const handlePrintInvoice = (inv: Invoice) => {
+    if (!selectedPatient) return;
+    setPrintableDoc({
+      kind: 'invoice',
+      title: "Facture / Note d'Honoraires",
+      reference: inv.invoiceNumber,
+      date: inv.issueDate,
+      patientName: inv.patientName,
+      patientCin: selectedPatient.cin,
+      patientPhone: selectedPatient.phone,
+      patientInsurance: inv.insuranceType || `${selectedPatient.insuranceType} (${selectedPatient.coverageRate}%)`,
+      patientInsuranceNumber: selectedPatient.insuranceNumber,
+      practitionerName: inv.practitionerName || staffProfile?.displayName || 'Praticien',
+      items: (inv.items || []).map((it) => ({
+        label: it.actName,
+        tooth: it.tooth,
+        qty: it.quantity,
+        unitPrice: it.unitPrice,
+        total: it.total,
+      })),
+      totalAmount: inv.totalAmount,
+      insuranceShare: inv.insuranceShare,
+      patientShare: inv.patientShare,
+      paidAmount: Number(inv.paidAmount || 0) + Number(inv.insurancePaidAmount || 0),
+    });
+  };
+
+  type UnifiedActRow = (typeof unifiedPatientActs)[number];
+
+  const openEditActModal = (act: UnifiedActRow) => {
+    setEditingActId(act.id);
+    setEditingActSource(act.source);
+    setEditingActCreatedBy(act.createdBy);
+    setSplitActPerTooth(false);
+    setNoteForm({
+      date: act.date || todayISO(),
+      realizationDate: act.realizationDate || act.date || todayISO(),
+      tooth: act.tooth || '',
+      faces: act.faces || '',
+      actName: act.actName || '',
+      actCode: act.actCode || '',
+      materials: act.materials || '',
+      report: act.report || '',
+      amount: act.price,
+      status:
+        act.status === 'Fini' || act.status === 'En cours' ? act.status : 'En attente',
+      practitionerId: act.practitionerId || user?.uid || '',
+    });
+    setShowNoteModal(true);
+  };
+
+  const openPayActModal = (act: UnifiedActRow) => {
+    if (!selectedPatient || !permissions.canCreateInvoicesAndPayments) return;
+    const defaultAmt =
+      act.remainingAmount > 0 ? act.remainingAmount : act.price > 0 ? act.price : 0;
+    setPayActTarget({
+      id: act.id,
+      source: act.source,
+      actCode: act.actCode,
+      actName: act.actName,
+      tooth: act.tooth,
+      faces: act.faces,
+      date: act.date,
+      realizationDate: act.realizationDate,
+      practitionerId: act.practitionerId,
+      practitionerName: act.practitionerName,
+      materials: act.materials,
+      report: act.report,
+      price: act.price,
+      receivedAmount: act.receivedAmount,
+      remainingAmount: act.remainingAmount,
+      status: act.status,
+      linkedInvoice: act.linkedInvoice,
+      createdBy: act.createdBy,
+    });
+    setActPayForm({
+      amount: defaultAmt,
+      method: 'Espèces',
+      payerType: 'Patient',
+      isAdvance: false,
+      date: todayISO(),
+      chequeNumber: '',
+      bankName: '',
+      chequeDepositDate: todayISO(),
+      notes: '',
+      printReceiptAfter: false,
+    });
+  };
+
+  const handleConfirmDeleteAct = async () => {
+    if (!selectedPatient || !deleteActTarget || deletingAct) return;
+    setDeletingAct(true);
+    try {
+      if (deleteActTarget.source === 'note') {
+        await deleteDoc(
+          doc(db, 'patients', selectedPatient.id, 'clinicalNotes', deleteActTarget.id)
+        );
+      }
+      if (deleteActTarget.isCsvOrigin) {
+        markCsvClinicalActDeleted(deleteActTarget.id);
+      }
+      void logActivity({
+        category: 'clinique',
+        title: `Acte supprimé : ${selectedPatient.firstName} ${selectedPatient.lastName}`,
+        detail: `${deleteActTarget.actName}${deleteActTarget.tooth ? ` · Dent ${deleteActTarget.tooth}` : ''}`,
+        section: 'patients',
+        patientId: selectedPatient.id,
+      });
+      setDeleteActTarget(null);
+      showToast('Acte clinique supprimé du dossier.', 'success');
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Impossible de supprimer l'acte clinique.",
+        'error'
+      );
+      reportFirestoreListenerError(
+        err,
+        OperationType.DELETE,
+        `patients/${selectedPatient.id}/clinicalNotes/${deleteActTarget.id}`
+      );
+    } finally {
+      setDeletingAct(false);
+    }
+  };
+
+  const handleConfirmMarkActFini = async () => {
+    if (!selectedPatient || !user || !confirmFinishActTarget || confirmingFinishAct) return;
+    setConfirmingFinishAct(true);
+    try {
+      await ensureCsvPatientSynced(selectedPatient.id);
+      const noteRef = doc(db, 'patients', selectedPatient.id, 'clinicalNotes', confirmFinishActTarget.id);
+      if (confirmFinishActTarget.source === 'note') {
+        await updateDoc(noteRef, {
+          status: 'Fini',
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const patName = (
+          selectedPatient.fullName || `${selectedPatient.firstName} ${selectedPatient.lastName}`.trim()
+        ).slice(0, 150);
+        const pracId =
+          staffList.some((s) => s.uid === confirmFinishActTarget.practitionerId)
+            ? confirmFinishActTarget.practitionerId
+            : selectedPatient.assignedPractitionerId || user.uid;
+        const pracName = (
+          confirmFinishActTarget.practitionerName ||
+          staffList.find((s) => s.uid === pracId)?.displayName ||
+          staffProfile?.displayName ||
+          'Praticien'
+        ).slice(0, 120);
+        await setDoc(noteRef, {
+          patientId: selectedPatient.id,
+          date: (confirmFinishActTarget.date || todayISO()).slice(0, 30),
+          realizationDate: (confirmFinishActTarget.realizationDate || todayISO()).slice(0, 30),
+          practitionerId: pracId,
+          practitionerName: pracName,
+          tooth: (confirmFinishActTarget.tooth || '').slice(0, 20),
+          faces: (confirmFinishActTarget.faces || '').slice(0, 30),
+          actCode: (confirmFinishActTarget.actCode || '').slice(0, 30),
+          actName: confirmFinishActTarget.actName.slice(0, 150) || 'Acte clinique',
+          materials: (confirmFinishActTarget.materials || '').slice(0, 200),
+          report: (confirmFinishActTarget.report || '').slice(0, 1000),
+          amount: Math.max(0, confirmFinishActTarget.price),
+          status: 'Fini',
+          paidAmount: Math.max(0, confirmFinishActTarget.receivedAmount),
+          invoiceId: confirmFinishActTarget.linkedInvoice?.id || '',
+          billed: Boolean(confirmFinishActTarget.linkedInvoice || confirmFinishActTarget.receivedAmount > 0),
+          createdBy: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        upsertCsvClinicalActOverride({
+          id: confirmFinishActTarget.id,
+          date: confirmFinishActTarget.date || todayISO(),
+          realizationDate: confirmFinishActTarget.realizationDate || todayISO(),
+          patientId: selectedPatient.id,
+          patientFileNumber: selectedPatient.fileNumber,
+          patientName: patName,
+          actName: confirmFinishActTarget.actName,
+          teeth: confirmFinishActTarget.tooth,
+          price: confirmFinishActTarget.price,
+          receivedAmount: confirmFinishActTarget.receivedAmount,
+          remainingAmount: confirmFinishActTarget.remainingAmount,
+          practitionerId: pracId,
+          practitionerName: pracName,
+          status: 'Fini',
+          isCsvArchive: true,
+        });
+      }
+      setConfirmFinishActTarget(null);
+      showToast('Acte confirmé comme terminé (Fini).', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Impossible de confirmer l'acte.", 'error');
+    } finally {
+      setConfirmingFinishAct(false);
+    }
+  };
+
+  const handleCreateAndPrintInvoiceForAct = async (act: UnifiedActRow) => {
+    if (!selectedPatient || !user || busyActId === act.id) return;
+    if (act.linkedInvoice) {
+      handlePrintInvoice(act.linkedInvoice);
+      return;
+    }
+    if (!permissions.canCreateInvoicesAndPayments) {
+      showToast('Création de facture réservée au Praticien Titulaire ou au Secrétariat.', 'error');
+      return;
+    }
+
+    setBusyActId(act.id);
+    try {
+      await ensureCsvPatientSynced(selectedPatient.id);
+      const invNum = await incrementCounter('invoiceCounter');
+      const invoiceId = generateSafeId('inv');
+      const invoiceNumber = `FAC-${new Date().getFullYear()}-${String(invNum).padStart(3, '0')}`;
+      const total = Math.max(0, Number(act.price || 0));
+      const insuranceShare = Math.round((total * Number(selectedPatient.coverageRate || 0)) / 100);
+      const patientShare = Math.max(0, total - insuranceShare);
+      const paidAmount = Math.min(total, Math.max(0, Number(act.receivedAmount || 0)));
+      const invStatus: InvoiceStatus =
+        total > 0 && paidAmount >= total - 0.01
+          ? 'Payée'
+          : paidAmount > 0.01
+          ? 'Partiellement payée'
+          : 'Émise';
+      const patName = (
+        selectedPatient.fullName || `${selectedPatient.firstName} ${selectedPatient.lastName}`.trim()
+      ).slice(0, 150);
+      const pracId =
+        staffList.some((s) => s.uid === act.practitionerId)
+          ? act.practitionerId
+          : selectedPatient.assignedPractitionerId || user.uid;
+      const pracName = (
+        act.practitionerName ||
+        staffList.find((s) => s.uid === pracId)?.displayName ||
+        staffProfile?.displayName ||
+        'Praticien'
+      ).slice(0, 120);
+      const issueDate = todayISO();
+      const itemLabel = act.faces ? `${act.actName} (${act.faces})` : act.actName;
+      const items = [
+        {
+          actCode: (act.actCode || 'ACT').slice(0, 30),
+          actName: itemLabel.slice(0, 150),
+          tooth: (act.tooth || '').slice(0, 20),
+          quantity: 1,
+          unitPrice: total,
+          total,
+        },
+      ];
+
+      await saveRecord(
+        'invoices',
+        invoiceId,
+        {
+          invoiceNumber,
+          patientId: selectedPatient.id,
+          patientName: patName,
+          practitionerId: pracId,
+          practitionerName: pracName,
+          planId: '',
+          actId: act.id,
+          issueDate,
+          dueDate: addDaysISO(issueDate, 15),
+          items,
+          totalAmount: total,
+          insuranceType: selectedPatient.insuranceType,
+          insuranceShare,
+          patientShare,
+          paidAmount,
+          insurancePaidAmount: 0,
+          status: invStatus,
+          insuranceClaimStatus:
+            selectedPatient.insuranceType && selectedPatient.insuranceType !== 'Aucune'
+              ? 'Dossier déposé'
+              : 'Aucune',
+          createdBy: user.uid,
+        },
+        true
+      );
+
+      const noteRef = doc(db, 'patients', selectedPatient.id, 'clinicalNotes', act.id);
+      if (act.source === 'note') {
+        await updateDoc(noteRef, {
+          billed: true,
+          invoiceId,
+          paidAmount,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(noteRef, {
+          patientId: selectedPatient.id,
+          date: (act.date || issueDate).slice(0, 30),
+          realizationDate: (act.realizationDate || '').slice(0, 30),
+          practitionerId: pracId,
+          practitionerName: pracName,
+          tooth: (act.tooth || '').slice(0, 20),
+          faces: (act.faces || '').slice(0, 30),
+          actCode: (act.actCode || '').slice(0, 30),
+          actName: act.actName.slice(0, 150) || 'Acte clinique',
+          materials: (act.materials || '').slice(0, 200),
+          report: (act.report || '').slice(0, 1000),
+          amount: total,
+          status:
+            act.status === 'Fini' || act.status === 'En cours' ? act.status : 'En attente',
+          paidAmount,
+          invoiceId,
+          billed: true,
+          createdBy: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        upsertCsvClinicalActOverride({
+          id: act.id,
+          date: (act.date || issueDate).slice(0, 30),
+          realizationDate: (act.realizationDate || '').slice(0, 30),
+          patientId: selectedPatient.id,
+          patientFileNumber: selectedPatient.fileNumber,
+          patientName: patName,
+          actName: act.actName,
+          teeth: act.tooth,
+          price: total,
+          receivedAmount: paidAmount,
+          remainingAmount: Math.max(0, total - paidAmount),
+          practitionerId: pracId,
+          practitionerName: pracName,
+          status:
+            act.status === 'Fini' || act.status === 'En cours' ? act.status : 'En attente',
+          isCsvArchive: true,
+        });
+      }
+
+      showToast(`Facture ${invoiceNumber} créée et prête à imprimer.`, 'success');
+      setPrintableDoc({
+        kind: 'invoice',
+        title: "Facture / Note d'Honoraires",
+        reference: invoiceNumber,
+        date: issueDate,
+        patientName: patName,
+        patientCin: selectedPatient.cin,
+        patientPhone: selectedPatient.phone,
+        patientInsurance: `${selectedPatient.insuranceType} (${selectedPatient.coverageRate}%)`,
+        patientInsuranceNumber: selectedPatient.insuranceNumber,
+        practitionerName: pracName,
+        items: items.map((it) => ({
+          label: it.actName,
+          tooth: it.tooth,
+          qty: it.quantity,
+          unitPrice: it.unitPrice,
+          total: it.total,
+        })),
+        totalAmount: total,
+        insuranceShare,
+        patientShare,
+        paidAmount,
+      });
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Impossible de créer la facture pour cet acte.',
+        'error'
+      );
+    } finally {
+      setBusyActId(null);
+    }
+  };
+
+  const handleSaveActPayment = async (e: React.FormEvent, forcePrintReceipt = false) => {
+    e.preventDefault();
+    if (!selectedPatient || !user || !payActTarget || savingActPayment) return;
+    const amt = Number(actPayForm.amount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      showToast('Veuillez saisir un montant encaissé supérieur à 0 MAD.', 'error');
+      return;
+    }
+
+    setSavingActPayment(true);
+    try {
+      await ensureCsvPatientSynced(selectedPatient.id);
+      const patName = (
+        selectedPatient.fullName || `${selectedPatient.firstName} ${selectedPatient.lastName}`.trim()
+      ).slice(0, 150);
+      const pracId =
+        staffList.some((s) => s.uid === payActTarget.practitionerId)
+          ? payActTarget.practitionerId
+          : selectedPatient.assignedPractitionerId || user.uid;
+      const pracName = (
+        payActTarget.practitionerName ||
+        staffList.find((s) => s.uid === pracId)?.displayName ||
+        staffProfile?.displayName ||
+        'Praticien'
+      ).slice(0, 120);
+      const payDate = (actPayForm.date || todayISO()).slice(0, 20);
+
+      let targetInvoice = payActTarget.linkedInvoice;
+      let targetInvoiceId = targetInvoice?.id || '';
+
+      if (targetInvoice && targetInvoiceId.startsWith('csv_inv_')) {
+        await ensureCsvInvoiceSynced(targetInvoiceId);
+      }
+
+      if (!targetInvoice) {
+        const invNum = await incrementCounter('invoiceCounter');
+        targetInvoiceId = generateSafeId('inv');
+        const invoiceNumber = `FAC-${new Date().getFullYear()}-${String(invNum).padStart(3, '0')}`;
+        const invTotal = Math.max(payActTarget.price, payActTarget.receivedAmount + amt);
+        const insShare = Math.round((invTotal * Number(selectedPatient.coverageRate || 0)) / 100);
+        const patShare = Math.max(0, invTotal - insShare);
+        const basePaid = Math.min(invTotal, Math.max(0, payActTarget.receivedAmount));
+        const initStatus: InvoiceStatus =
+          invTotal > 0 && basePaid >= invTotal - 0.01
+            ? 'Payée'
+            : basePaid > 0.01
+            ? 'Partiellement payée'
+            : 'Émise';
+        const itemLabel = payActTarget.faces
+          ? `${payActTarget.actName} (${payActTarget.faces})`
+          : payActTarget.actName;
+        const newInvPayload = {
+          invoiceNumber,
+          patientId: selectedPatient.id,
+          patientName: patName,
+          practitionerId: pracId,
+          practitionerName: pracName,
+          planId: '',
+          actId: payActTarget.id,
+          issueDate: payDate,
+          dueDate: addDaysISO(payDate, 15),
+          items: [
+            {
+              actCode: (payActTarget.actCode || 'ACT').slice(0, 30),
+              actName: itemLabel.slice(0, 150),
+              tooth: (payActTarget.tooth || '').slice(0, 20),
+              quantity: 1,
+              unitPrice: invTotal,
+              total: invTotal,
+            },
+          ],
+          totalAmount: invTotal,
+          insuranceType: selectedPatient.insuranceType,
+          insuranceShare: insShare,
+          patientShare: patShare,
+          paidAmount: basePaid,
+          insurancePaidAmount: 0,
+          status: initStatus,
+          insuranceClaimStatus:
+            selectedPatient.insuranceType && selectedPatient.insuranceType !== 'Aucune'
+              ? ('Dossier déposé' as const)
+              : ('Aucune' as const),
+          createdBy: user.uid,
+        };
+        await saveRecord('invoices', targetInvoiceId, newInvPayload, true);
+        targetInvoice = { id: targetInvoiceId, ...newInvPayload };
+      }
+
+      const recNum = await incrementCounter('receiptCounter');
+      const receiptNumber = `REC-${new Date().getFullYear()}-${String(recNum).padStart(3, '0')}`;
+      const newReceivedTotal = payActTarget.receivedAmount + amt;
+      const nextActRemaining = Math.max(0, payActTarget.price - newReceivedTotal);
+
+      await saveRecord(
+        'payments',
+        generateSafeId('pay'),
+        {
+          receiptNumber,
+          invoiceId: targetInvoiceId,
+          patientId: selectedPatient.id,
+          patientName: patName,
+          practitionerId: pracId,
+          practitionerName: pracName,
+          date: payDate,
+          amount: amt,
+          method: actPayForm.method,
+          payerType: actPayForm.payerType,
+          isAdvance: actPayForm.isAdvance,
+          chequeNumber:
+            actPayForm.method === 'Chèque' ? actPayForm.chequeNumber.trim().slice(0, 60) : '',
+          bankName:
+            actPayForm.method === 'Chèque' ? actPayForm.bankName.trim().slice(0, 80) : '',
+          chequeDepositDate:
+            actPayForm.method === 'Chèque' ? actPayForm.chequeDepositDate : '',
+          actCode: (payActTarget.actCode || '').slice(0, 30),
+          actName: payActTarget.actName.slice(0, 150),
+          actFees: Math.max(0, payActTarget.price),
+          previousPayment: Math.max(0, payActTarget.receivedAmount),
+          remainingBalance: nextActRemaining,
+          actIdRef: payActTarget.id.slice(0, 128),
+          notes: actPayForm.notes.trim().slice(0, 250),
+          createdBy: user.uid,
+        },
+        true
+      );
+
+      const nextInvPaid =
+        actPayForm.payerType === 'Patient'
+          ? Number(targetInvoice.paidAmount || 0) + amt
+          : Number(targetInvoice.paidAmount || 0);
+      const nextInvInsPaid =
+        actPayForm.payerType === 'Mutuelle'
+          ? Number(targetInvoice.insurancePaidAmount || 0) + amt
+          : Number(targetInvoice.insurancePaidAmount || 0);
+      const invTotalPaid = nextInvPaid + nextInvInsPaid;
+      const nextInvStatus: InvoiceStatus =
+        invTotalPaid >= Number(targetInvoice.totalAmount || 0) - 0.01
+          ? 'Payée'
+          : invTotalPaid > 0.01
+          ? 'Partiellement payée'
+          : targetInvoice.status;
+      const nextClaimStatus =
+        actPayForm.payerType === 'Mutuelle'
+          ? nextInvInsPaid >= Number(targetInvoice.insuranceShare || 0) - 0.01
+            ? 'Remboursée'
+            : 'En attente remboursement'
+          : targetInvoice.insuranceClaimStatus || 'Aucune';
+
+      await saveRecord(
+        'invoices',
+        targetInvoiceId,
+        {
+          paidAmount: nextInvPaid,
+          insurancePaidAmount: nextInvInsPaid,
+          status: nextInvStatus,
+          insuranceClaimStatus: nextClaimStatus,
+        },
+        false
+      );
+
+      const noteRef = doc(db, 'patients', selectedPatient.id, 'clinicalNotes', payActTarget.id);
+      if (payActTarget.source === 'note') {
+        const notePatch: Record<string, unknown> = {
+          paidAmount: newReceivedTotal,
+          billed: true,
+          invoiceId: targetInvoiceId,
+          updatedAt: serverTimestamp(),
+        };
+        if (
+          (actualRole === 'titulaire' || actualRole === 'secretaire') &&
+          nextActRemaining <= 0 &&
+          payActTarget.price > 0
+        ) {
+          notePatch.status = 'Fini';
+        }
+        await updateDoc(noteRef, notePatch);
+      } else {
+        const nextStatus =
+          nextActRemaining <= 0 && payActTarget.price > 0
+            ? 'Fini'
+            : payActTarget.status === 'Fini' || payActTarget.status === 'En cours'
+            ? payActTarget.status
+            : 'En cours';
+        await setDoc(noteRef, {
+          patientId: selectedPatient.id,
+          date: (payActTarget.date || payDate).slice(0, 30),
+          realizationDate: (payActTarget.realizationDate || payDate).slice(0, 30),
+          practitionerId: pracId,
+          practitionerName: pracName,
+          tooth: (payActTarget.tooth || '').slice(0, 20),
+          faces: (payActTarget.faces || '').slice(0, 30),
+          actCode: (payActTarget.actCode || '').slice(0, 30),
+          actName: payActTarget.actName.slice(0, 150) || 'Acte clinique',
+          materials: (payActTarget.materials || '').slice(0, 200),
+          report: (payActTarget.report || '').slice(0, 1000),
+          amount: Math.max(0, payActTarget.price),
+          status: nextStatus,
+          paidAmount: newReceivedTotal,
+          invoiceId: targetInvoiceId,
+          billed: true,
+          createdBy: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        upsertCsvClinicalActOverride({
+          id: payActTarget.id,
+          date: payActTarget.date || payDate,
+          realizationDate: payActTarget.realizationDate || payDate,
+          patientId: selectedPatient.id,
+          patientFileNumber: selectedPatient.fileNumber,
+          patientName: patName,
+          actName: payActTarget.actName,
+          teeth: payActTarget.tooth,
+          price: payActTarget.price,
+          receivedAmount: newReceivedTotal,
+          remainingAmount: nextActRemaining,
+          practitionerId: pracId,
+          practitionerName: pracName,
+          status: nextStatus,
+          isCsvArchive: true,
+        });
+      }
+
+      const shouldPrint = forcePrintReceipt || actPayForm.printReceiptAfter;
+      const receiptSubtitle = `${payActTarget.actCode ? `${payActTarget.actCode} — ` : ''}${payActTarget.actName}${payActTarget.tooth ? ` (Dent #${payActTarget.tooth})` : ''}`;
+      const receiptMethodLabel = `${actPayForm.method}${actPayForm.chequeNumber ? ` N° ${actPayForm.chequeNumber}` : ''}`;
+      const receiptNotes = actPayForm.notes.trim() || `Paiement enregistré pour : ${payActTarget.actName}`;
+      const totalFees = payActTarget.price;
+
+      setPayActTarget(null);
+      showToast(`Paiement de ${formatMAD(amt)} enregistré (${receiptNumber}).`, 'success');
+
+      if (shouldPrint) {
+        setPrintableDoc({
+          kind: 'receipt',
+          title: 'Reçu de Paiement',
+          subtitle: receiptSubtitle,
+          reference: receiptNumber,
+          date: payDate,
+          patientName: patName,
+          patientCin: selectedPatient.cin,
+          patientPhone: selectedPatient.phone,
+          patientInsurance: `${selectedPatient.insuranceType} (${selectedPatient.coverageRate}%)`,
+          patientInsuranceNumber: selectedPatient.insuranceNumber,
+          practitionerName: pracName,
+          totalAmount: totalFees > 0 ? totalFees : amt,
+          paidAmount: amt,
+          paymentMethod: receiptMethodLabel,
+          bodyText: receiptNotes,
+        });
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Erreur lors de l'enregistrement du paiement.",
+        'error'
+      );
+    } finally {
+      setSavingActPayment(false);
+    }
+  };
+
   const handlePrintMedicalDocument = (docItem: MedicalDocument) => {
     if (!selectedPatient) return;
     const kind =
@@ -1322,6 +2499,9 @@ export const PatientsView: React.FC = () => {
   }
 
   if (!selectedPatient) {
+    if (isEmbedded) {
+      return null;
+    }
     return (
       <div className="space-y-5">
         {/* Directory Search & Filters */}
@@ -1605,16 +2785,46 @@ export const PatientsView: React.FC = () => {
                           {p.csvUpdatedBy && <div className="text-slate-700 dark:text-slate-300">{p.csvUpdatedBy}</div>}
                         </td>
                         <td className="px-3 py-2.5 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setSelectedPatientId(p.id);
-                            }}
-                            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-sky-700 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/60"
-                          >
-                            Ouvrir
-                          </button>
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            {permissions.canEditPatientsIdentity && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openEditPatientModal(p);
+                                }}
+                                title="Modifier la fiche patient"
+                                aria-label={`Modifier ${p.firstName} ${p.lastName}`}
+                                className="inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                            {actualRole === 'titulaire' && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setDeletePatientTarget(p);
+                                }}
+                                title="Supprimer le dossier patient"
+                                aria-label={`Supprimer ${p.firstName} ${p.lastName}`}
+                                className="inline-flex items-center justify-center rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 p-1.5 text-rose-700 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/50"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedPatientId(p.id);
+                              }}
+                              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-sky-700 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/60"
+                            >
+                              Ouvrir
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -1639,6 +2849,22 @@ export const PatientsView: React.FC = () => {
             onSubmit={handleSavePatient}
           />
         )}
+
+        <ConfirmActionModal
+          open={Boolean(deletePatientTarget)}
+          title="Supprimer ce dossier patient ?"
+          subtitle={
+            deletePatientTarget
+              ? `${deletePatientTarget.firstName} ${deletePatientTarget.lastName} · ${deletePatientTarget.fileNumber}`
+              : undefined
+          }
+          description="Cette action supprime le dossier patient de l'annuaire actif. Vérifiez qu'aucune facture ou prise en charge en cours n'y est rattachée."
+          tone="danger"
+          confirmLabel="Confirmer la suppression"
+          busy={deletingPatient}
+          onConfirm={handleConfirmDeletePatient}
+          onCancel={() => setDeletePatientTarget(null)}
+        />
       </div>
     );
   }
@@ -1672,11 +2898,11 @@ export const PatientsView: React.FC = () => {
           <div className="space-y-1 min-w-0 flex-1">
             <button
               type="button"
-              onClick={() => setSelectedPatientId(null)}
+              onClick={closeSelectedPatient}
               className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-700 dark:text-sky-400 hover:underline mb-1"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
-              <span>Retour au répertoire patients</span>
+              <span>{isEmbedded ? 'Retour aux rendez-vous' : 'Retour au répertoire patients'}</span>
             </button>
             <div className="flex flex-wrap items-center gap-3">
               <h2 className="text-xl font-bold text-slate-900 dark:text-slate-100">
@@ -1799,19 +3025,36 @@ export const PatientsView: React.FC = () => {
               </div>
             )}
             {permissions.canUploadImaging && (
-              <button
-                type="button"
-                onClick={() => {
-                  setAnnotateTargetImage(null);
-                  setCaptureInitialCategory('Photo Clinique');
-                  setShowQuickCaptureModal(true);
-                }}
-                title="Prendre une photo clinique ou un cliché intra-oral avec la caméra et l'annoter"
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#163B63] dark:bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0F2C4C] dark:hover:bg-sky-500 transition-colors shadow-xs whitespace-nowrap min-h-[40px]"
-              >
-                <Camera className="h-3.5 w-3.5 shrink-0" />
-                <span>Caméra &amp; Imagerie</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAnnotateTargetImage(null);
+                    setCaptureInitialMode('document');
+                    setCaptureInitialCategory('Ordonnance');
+                    setShowQuickCaptureModal(true);
+                  }}
+                  title="Utiliser la caméra de l'appareil pour scanner et intégrer une ordonnance ou un rapport au dossier"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white transition-colors shadow-xs whitespace-nowrap min-h-[40px]"
+                >
+                  <ScanLine className="h-3.5 w-3.5 shrink-0" />
+                  <span>Scanner document (Caméra)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAnnotateTargetImage(null);
+                    setCaptureInitialMode('imaging');
+                    setCaptureInitialCategory('Photo Clinique');
+                    setShowQuickCaptureModal(true);
+                  }}
+                  title="Prendre une photo clinique ou un cliché intra-oral avec la caméra et l'annoter"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#163B63] dark:bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0F2C4C] dark:hover:bg-sky-500 transition-colors shadow-xs whitespace-nowrap min-h-[40px]"
+                >
+                  <Camera className="h-3.5 w-3.5 shrink-0" />
+                  <span>Caméra &amp; Imagerie</span>
+                </button>
+              </>
             )}
             <button
               type="button"
@@ -1825,9 +3068,21 @@ export const PatientsView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => openEditPatientModal(selectedPatient)}
-                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
               >
-                Modifier Fiche & Anamnèse
+                <Pencil className="h-3.5 w-3.5" />
+                <span>Modifier Fiche &amp; Anamnèse</span>
+              </button>
+            )}
+            {actualRole === 'titulaire' && (
+              <button
+                type="button"
+                onClick={() => setDeletePatientTarget(selectedPatient)}
+                title="Supprimer ce dossier patient"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50/80 dark:bg-rose-950/40 px-3 py-2 text-xs font-medium text-rose-700 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/50 whitespace-nowrap"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>Supprimer</span>
               </button>
             )}
           </div>
@@ -1839,10 +3094,10 @@ export const PatientsView: React.FC = () => {
             [
               ['odontogram', 'Odontogramme FDI'],
               ['timeline', 'Ligne de temps 360°'],
-              ['notes', `Fil d'Actes (${clinicalNotes.length + patientClinicalActs.length})`],
+              ['notes', `Fil d'Actes (${unifiedPatientActs.length})`],
               ['history', 'Historique'],
               ...(permissions.canAccessImaging
-                ? ([['imaging', `Imagerie & Avant/Après (${imagingList.length})`]] as const)
+                ? ([['imaging', `Documents & Imagerie (${imagingList.length})`]] as const)
                 : []),
               ...(permissions.canViewFinancialTotals
                 ? ([['finance', `Plans, Factures & Docs (${patientPlans.length} / ${patientInvoices.length})`]] as const)
@@ -1884,8 +3139,13 @@ export const PatientsView: React.FC = () => {
             onUpdateTeethBatch={handleUpdateOdontogramTeethBatch}
             onQuickAddAct={(toothId, faces) => {
               const defaultAct = actsCatalog[0];
+              setEditingActId(null);
+              setEditingActSource(null);
+              setEditingActCreatedBy('');
               setSplitActPerTooth(false);
               setNoteForm({
+                date: todayISO(),
+                realizationDate: todayISO(),
                 tooth: toothId,
                 faces,
                 actName: defaultAct?.name || 'Consultation & Bilan complet',
@@ -1893,6 +3153,8 @@ export const PatientsView: React.FC = () => {
                 materials: '',
                 report: '',
                 amount: defaultAct?.defaultPrice || 300,
+                status: 'En attente',
+                practitionerId: user?.uid || selectedPatient.assignedPractitionerId || '',
               });
               setShowNoteModal(true);
             }}
@@ -1906,7 +3168,7 @@ export const PatientsView: React.FC = () => {
       {activeTab === 'timeline' && (
         <PatientTimeline
           clinicalNotes={clinicalNotes}
-          clinicalActs={patientClinicalActs}
+          clinicalActs={visiblePatientCsvActs}
           medicalDocuments={patientMedicalDocs}
           imagingList={imagingList}
           treatmentPlans={patientPlans}
@@ -1926,13 +3188,13 @@ export const PatientsView: React.FC = () => {
       {activeTab === 'notes' && (
         <div className="space-y-5">
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Actes Cliniques & Historique des Soins ({patientClinicalActs.length + clinicalNotes.length})
+                  Actes Cliniques &amp; Historique des Soins ({unifiedPatientActs.length})
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Date, Date de réalisation, N° patient, Acte, Dents, Prix, Reçu, Reste, Praticien et Statut
+                  Ajoutez un paiement par acte, modifiez/supprimez un acte, ou générez et imprimez sa facture A4.
                 </p>
               </div>
               {permissions.canEditOdontogramAndNotes && (
@@ -1940,8 +3202,13 @@ export const PatientsView: React.FC = () => {
                   type="button"
                   onClick={() => {
                     const defaultAct = actsCatalog[0];
+                    setEditingActId(null);
+                    setEditingActSource(null);
+                    setEditingActCreatedBy('');
                     setSplitActPerTooth(false);
                     setNoteForm({
+                      date: todayISO(),
+                      realizationDate: todayISO(),
                       tooth: '',
                       faces: '',
                       actName: defaultAct?.name || 'Consultation & Bilan complet',
@@ -1949,6 +3216,8 @@ export const PatientsView: React.FC = () => {
                       materials: '',
                       report: '',
                       amount: defaultAct?.defaultPrice || 300,
+                      status: 'En attente',
+                      practitionerId: user?.uid || selectedPatient.assignedPractitionerId || '',
                     });
                     setShowNoteModal(true);
                   }}
@@ -1960,54 +3229,67 @@ export const PatientsView: React.FC = () => {
               )}
             </div>
 
-            {clinicalNotes.length > 0 && (
-              <div className="divide-y divide-slate-100 dark:divide-slate-800 border-b border-slate-100 dark:border-slate-800 pb-3">
-                {clinicalNotes.map((n) => (
-                  <div key={n.id} className="py-3 flex flex-wrap items-start justify-between gap-4">
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2 text-xs">
-                        <span className="font-mono text-slate-500 dark:text-slate-400 tabular-nums">{formatDateFR(n.date)}</span>
-                        <span className="text-slate-300 dark:text-slate-600">·</span>
-                        <span className="font-semibold text-slate-900 dark:text-slate-100">{n.actName}</span>
-                        {n.tooth && (
-                          <span className="font-mono text-sky-700 dark:text-sky-400 font-medium">
-                            Dent #{n.tooth} {n.faces ? `(${n.faces})` : ''}
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-xs text-slate-600 dark:text-slate-300">
-                        Praticien : {n.practitionerName}
-                        {n.materials ? ` · Matériaux : ${n.materials}` : ''}
-                      </p>
-                      {n.report && <p className="text-xs text-slate-700 dark:text-slate-300 mt-1">{n.report}</p>}
-                    </div>
-                    {permissions.canViewFinancialTotals && (
-                      <div className="text-right text-xs tabular-nums">
-                        <p className="font-mono font-semibold text-slate-900 dark:text-slate-100">{formatMAD(n.amount)}</p>
-                        <p className={n.billed ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'}>
-                          {n.billed ? 'Facturé' : 'À facturer'}
-                        </p>
-                      </div>
-                    )}
-                  </div>
-                ))}
+            {unifiedPatientActs.length > 0 && permissions.canViewFinancialTotals && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 px-3.5 py-2.5">
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">Honoraires cumulés</p>
+                  <p className="font-mono text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                    {formatMAD(patientActsTotals.price)}
+                  </p>
+                </div>
+                <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 px-3.5 py-2.5">
+                  <p className="text-[11px] text-emerald-700 dark:text-emerald-300">Total encaissé sur actes</p>
+                  <p className="font-mono text-sm font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                    {formatMAD(patientActsTotals.received)}
+                  </p>
+                </div>
+                <div className="rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 px-3.5 py-2.5">
+                  <p className="text-[11px] text-rose-700 dark:text-rose-300">Reste à régler</p>
+                  <p className="font-mono text-sm font-bold text-rose-700 dark:text-rose-300 tabular-nums">
+                    {formatMAD(patientActsTotals.remaining)}
+                  </p>
+                </div>
               </div>
             )}
 
-            {patientClinicalActs.length === 0 && clinicalNotes.length === 0 ? (
+            {unifiedPatientActs.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="relative flex-1 min-w-[200px]">
+                  <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    value={actsSearch}
+                    onChange={(e) => setActsSearch(e.target.value)}
+                    placeholder="Rechercher acte, dent, praticien, N° facture..."
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 pl-8 pr-3 py-1.5 text-xs"
+                  />
+                </div>
+                {permissions.canViewFinancialTotals && (
+                  <select
+                    value={actsFilter}
+                    onChange={(e) => setActsFilter(e.target.value as 'all' | 'unpaid' | 'unbilled')}
+                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-1.5 text-xs"
+                  >
+                    <option value="all">Tous les actes ({unifiedPatientActs.length})</option>
+                    <option value="unpaid">Avec reste à payer</option>
+                    <option value="unbilled">Non encore facturés</option>
+                  </select>
+                )}
+              </div>
+            )}
+
+            {filteredPatientActs.length === 0 ? (
               <p className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
-                Aucun acte clinique enregistré pour ce patient.
+                {unifiedPatientActs.length === 0
+                  ? 'Aucun acte clinique enregistré pour ce patient.'
+                  : 'Aucun acte correspondant aux filtres sélectionnés.'}
               </p>
-            ) : patientClinicalActs.length > 0 && (
+            ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                      <th className="px-3 py-2.5 font-medium">Date</th>
-                      <th className="px-3 py-2.5 font-medium">Date de réalisation</th>
-                      <th className="px-3 py-2.5 font-medium">N° Patient</th>
-                      <th className="px-3 py-2.5 font-medium">Patient</th>
-                      <th className="px-3 py-2.5 font-medium">Acte</th>
+                      <th className="px-3 py-2.5 font-medium">Date / Réalisation</th>
+                      <th className="px-3 py-2.5 font-medium">Acte &amp; Observations</th>
                       <th className="px-3 py-2.5 font-medium">Dents</th>
                       {permissions.canViewFinancialTotals && (
                         <>
@@ -2017,67 +3299,226 @@ export const PatientsView: React.FC = () => {
                         </>
                       )}
                       <th className="px-3 py-2.5 font-medium">Praticien</th>
-                      <th className="px-3 py-2.5 font-medium">Statut</th>
+                      <th className="px-3 py-2.5 font-medium">Statut &amp; Facture</th>
+                      <th className="px-3 py-2.5 font-medium text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {patientClinicalActs.map((act) => (
-                      <tr key={act.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                        <td className="px-3 py-2.5 font-mono text-slate-600 dark:text-slate-300 tabular-nums whitespace-nowrap">
-                          {act.date ? formatDateFR(act.date) : '—'}
-                        </td>
-                        <td className="px-3 py-2.5 font-mono text-slate-600 dark:text-slate-300 tabular-nums whitespace-nowrap">
-                          {act.realizationDate ? formatDateFR(act.realizationDate) : '—'}
-                        </td>
-                        <td className="px-3 py-2.5 font-mono text-slate-600 dark:text-slate-300 tabular-nums whitespace-nowrap">
-                          {act.patientFileNumber}
-                        </td>
-                        <td className="px-3 py-2.5 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                          {act.patientName}
-                        </td>
-                        <td className="px-3 py-2.5 text-slate-800 dark:text-slate-200 min-w-[220px]">
-                          {act.actName}
-                        </td>
-                        <td className="px-3 py-2.5 font-mono text-sky-700 dark:text-sky-400 whitespace-nowrap">
-                          {act.teeth || '—'}
-                        </td>
-                        {permissions.canViewFinancialTotals && (
-                          <>
-                            <td className="px-3 py-2.5 text-right font-mono font-medium text-slate-900 dark:text-slate-100 tabular-nums whitespace-nowrap">
-                              {formatMAD(act.price)}
-                            </td>
-                            <td className="px-3 py-2.5 text-right font-mono text-emerald-700 dark:text-emerald-400 tabular-nums whitespace-nowrap">
-                              {formatMAD(act.receivedAmount)}
-                            </td>
-                            <td
-                              className={`px-3 py-2.5 text-right font-mono font-semibold tabular-nums whitespace-nowrap ${
-                                act.remainingAmount > 0
-                                  ? 'text-red-700 dark:text-red-400'
-                                  : 'text-slate-500 dark:text-slate-400'
-                              }`}
-                            >
-                              {formatMAD(act.remainingAmount)}
-                            </td>
-                          </>
-                        )}
-                        <td className="px-3 py-2.5 text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                          {act.practitionerName}
-                        </td>
-                        <td className="px-3 py-2.5 whitespace-nowrap">
-                          <span
-                            className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
-                              act.status === 'Fini'
-                                ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
-                                : act.status === 'En cours'
-                                ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300'
-                                : 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
-                            }`}
-                          >
-                            {act.status}
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
+                    {filteredPatientActs.map((act) => {
+                      const canEditAct =
+                        permissions.canEditOdontogramAndNotes &&
+                        (actualRole === 'titulaire' || actualRole === 'collaborateur');
+                      const canDeleteAct =
+                        actualRole === 'titulaire' ||
+                        (actualRole === 'collaborateur' &&
+                          act.source === 'note' &&
+                          act.createdBy === user?.uid);
+                      const canPayAct = permissions.canCreateInvoicesAndPayments;
+                      const canCreateInv = permissions.canCreateInvoicesAndPayments;
+                      const canPrintExistingInv =
+                        Boolean(act.linkedInvoice) && permissions.canViewFinancialTotals;
+
+                      return (
+                        <tr key={act.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 align-top">
+                          <td className="px-3 py-2.5 font-mono text-slate-600 dark:text-slate-300 tabular-nums whitespace-nowrap">
+                            <div>{act.date ? formatDateFR(act.date) : '—'}</div>
+                            {act.realizationDate && act.realizationDate !== act.date && (
+                              <div className="text-[10px] text-slate-400">
+                                Réal. {formatDateFR(act.realizationDate)}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 text-slate-800 dark:text-slate-200 min-w-[210px] max-w-xs">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {act.actCode && (
+                                <span className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:text-slate-300">
+                                  {act.actCode}
+                                </span>
+                              )}
+                              <span className="font-semibold text-slate-900 dark:text-slate-100">
+                                {act.actName}
+                              </span>
+                            </div>
+                            {act.materials && (
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                Matériaux : {act.materials}
+                              </p>
+                            )}
+                            {act.report && (
+                              <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5 line-clamp-2">
+                                {act.report}
+                              </p>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 font-mono text-sky-700 dark:text-sky-400 whitespace-nowrap">
+                            {act.tooth || '—'}
+                            {act.faces ? ` (${act.faces})` : ''}
+                          </td>
+                          {permissions.canViewFinancialTotals && (
+                            <>
+                              <td className="px-3 py-2.5 text-right font-mono font-medium text-slate-900 dark:text-slate-100 tabular-nums whitespace-nowrap">
+                                {formatMAD(act.price)}
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-mono text-emerald-700 dark:text-emerald-400 tabular-nums whitespace-nowrap">
+                                {formatMAD(act.receivedAmount)}
+                              </td>
+                              <td
+                                className={`px-3 py-2.5 text-right font-mono font-semibold tabular-nums whitespace-nowrap ${
+                                  act.remainingAmount > 0
+                                    ? 'text-red-700 dark:text-red-400'
+                                    : 'text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                {formatMAD(act.remainingAmount)}
+                              </td>
+                            </>
+                          )}
+                          <td className="px-3 py-2.5 text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                            {act.practitionerName}
+                          </td>
+                          <td className="px-3 py-2.5 whitespace-nowrap">
+                            <div className="flex flex-col items-start gap-1">
+                              <span
+                                className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                                  act.status === 'Fini'
+                                    ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                    : act.status === 'En cours'
+                                    ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300'
+                                    : 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+                                }`}
+                              >
+                                {act.status}
+                              </span>
+                              {permissions.canViewFinancialTotals && (
+                                <span
+                                  className={`font-mono text-[10px] ${
+                                    act.linkedInvoice || act.billed
+                                      ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                                      : 'text-slate-400 dark:text-slate-500'
+                                  }`}
+                                >
+                                  {act.linkedInvoice
+                                    ? act.linkedInvoice.invoiceNumber
+                                    : act.billed
+                                    ? 'Facturé'
+                                    : 'Non facturé'}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                            <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                              {canPayAct && (act.remainingAmount > 0 || act.price === 0) && (
+                                <button
+                                  type="button"
+                                  onClick={() => openPayActModal(act)}
+                                  title="Enregistrer un paiement pour cet acte"
+                                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700"
+                                >
+                                  <CreditCard className="h-3 w-3" />
+                                  <span>Paiement</span>
+                                </button>
+                              )}
+                              {canPayAct && act.remainingAmount <= 0 && act.price > 0 && (
+                                <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 px-2 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                                  <CheckCircle2 className="h-3 w-3" />
+                                  <span>Soldé</span>
+                                </span>
+                              )}
+                              {(canCreateInv || canPrintExistingInv) && (
+                                <button
+                                  type="button"
+                                  disabled={busyActId === act.id}
+                                  onClick={() => void handleCreateAndPrintInvoiceForAct(act)}
+                                  title={
+                                    act.linkedInvoice
+                                      ? `Imprimer la facture ${act.linkedInvoice.invoiceNumber}`
+                                      : 'Créer une facture pour cet acte et l’imprimer'
+                                  }
+                                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium border disabled:opacity-50 ${
+                                    act.linkedInvoice
+                                      ? 'border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50'
+                                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700'
+                                  }`}
+                                >
+                                  <Printer className="h-3 w-3" />
+                                  <span>
+                                    {busyActId === act.id
+                                      ? 'Facturation...'
+                                      : act.linkedInvoice
+                                      ? 'Imprimer facture'
+                                      : 'Facturer & Imprimer'}
+                                  </span>
+                                </button>
+                              )}
+                              {canEditAct && act.status !== 'Fini' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setConfirmFinishActTarget({
+                                      id: act.id,
+                                      source: act.source,
+                                      actCode: act.actCode,
+                                      actName: act.actName,
+                                      tooth: act.tooth,
+                                      faces: act.faces,
+                                      date: act.date,
+                                      realizationDate: act.realizationDate,
+                                      practitionerId: act.practitionerId,
+                                      practitionerName: act.practitionerName,
+                                      materials: act.materials,
+                                      report: act.report,
+                                      price: act.price,
+                                      receivedAmount: act.receivedAmount,
+                                      remainingAmount: act.remainingAmount,
+                                      linkedInvoice: act.linkedInvoice,
+                                    })
+                                  }
+                                  title="Confirmer cet acte comme réalisé (Fini)"
+                                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/40"
+                                >
+                                  <Check className="h-3 w-3" />
+                                  <span>Confirmer</span>
+                                </button>
+                              )}
+                              {canEditAct && (
+                                <button
+                                  type="button"
+                                  onClick={() => openEditActModal(act)}
+                                  title="Modifier cet acte"
+                                  aria-label={`Modifier ${act.actName}`}
+                                  className="inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                              {canDeleteAct && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setDeleteActTarget({
+                                      id: act.id,
+                                      source: act.source,
+                                      isCsvOrigin: act.isCsvOrigin,
+                                      actName: act.actName,
+                                      date: act.date,
+                                      tooth: act.tooth,
+                                      price: act.price,
+                                      linkedInvoiceNumber: act.linkedInvoice?.invoiceNumber,
+                                    })
+                                  }
+                                  title="Supprimer cet acte"
+                                  aria-label={`Supprimer ${act.actName}`}
+                                  className="inline-flex items-center justify-center rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 p-1.5 text-rose-700 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/50"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -2122,10 +3563,16 @@ export const PatientsView: React.FC = () => {
               </div>
               <button
                 type="button"
-                onClick={() => setActiveSection('appointments')}
+                onClick={() => {
+                  if (isEmbedded) {
+                    closeSelectedPatient();
+                  } else {
+                    setActiveSection('appointments');
+                  }
+                }}
                 className="text-xs font-medium text-sky-700 dark:text-sky-400 hover:underline"
               >
-                Ouvrir l'agenda
+                {isEmbedded ? 'Fermer le dossier' : "Ouvrir l'agenda"}
               </button>
             </div>
 
@@ -2174,9 +3621,30 @@ export const PatientsView: React.FC = () => {
         </div>
       )}
 
-      {activeTab === 'imaging' && (
+      {activeTab === 'imaging' && (() => {
+        const DOC_CATS: ImagingCategory[] = [
+          'Ordonnance',
+          'Rapport médical',
+          'Compte-rendu',
+          'Feuille de soins',
+          'Document',
+        ];
+        const filteredImaging = imagingList.filter((img) => {
+          if (imagingFilter === 'documents') return DOC_CATS.includes(img.category);
+          if (imagingFilter === 'radios') return !DOC_CATS.includes(img.category);
+          return true;
+        });
+        const canEditSelectedImage = Boolean(
+          selectedImage && (permissions.canUploadImaging || actualRole === 'titulaire')
+        );
+        const canDeleteSelectedImage = Boolean(
+          selectedImage &&
+            (actualRole === 'titulaire' ||
+              (permissions.canUploadImaging && selectedImage.uploadedBy === user?.uid))
+        );
+        return (
         <div className="space-y-5">
-          {/* Upload Bar */}
+          {/* Upload & Camera Document Scanner Bar */}
           {permissions.canUploadImaging && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
               <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -2192,6 +3660,10 @@ export const PatientsView: React.FC = () => {
                   <option value="Téléradiographie">Téléradiographie</option>
                   <option value="Photo Avant">Photo Avant</option>
                   <option value="Photo Après">Photo Après</option>
+                  <option value="Ordonnance">Ordonnance (scan)</option>
+                  <option value="Rapport médical">Rapport médical (scan)</option>
+                  <option value="Compte-rendu">Compte-rendu (scan)</option>
+                  <option value="Feuille de soins">Feuille de soins (scan)</option>
                   <option value="Document">Document scanné</option>
                 </select>
                 <input
@@ -2208,7 +3680,25 @@ export const PatientsView: React.FC = () => {
                   type="button"
                   onClick={() => {
                     setAnnotateTargetImage(null);
-                    setCaptureInitialCategory(uploadCategory || 'Photo Clinique');
+                    setCaptureInitialMode('document');
+                    setCaptureInitialCategory(
+                      DOC_CATS.includes(uploadCategory) ? uploadCategory : 'Ordonnance'
+                    );
+                    setShowQuickCaptureModal(true);
+                  }}
+                  className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white transition-colors min-h-[40px]"
+                >
+                  <ScanLine className="h-3.5 w-3.5 shrink-0" />
+                  <span>Scanner document (Caméra)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAnnotateTargetImage(null);
+                    setCaptureInitialMode('imaging');
+                    setCaptureInitialCategory(
+                      DOC_CATS.includes(uploadCategory) ? 'Photo Clinique' : uploadCategory
+                    );
                     setShowQuickCaptureModal(true);
                   }}
                   className="inline-flex items-center gap-2 rounded-lg bg-[#163B63] dark:bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0F2C4C] dark:hover:bg-sky-500 transition-colors min-h-[40px]"
@@ -2225,18 +3715,50 @@ export const PatientsView: React.FC = () => {
             </div>
           )}
 
-          {/* Diagnostic Analysis Console */}
+          {/* Diagnostic Analysis Console & Document Viewer */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
             <div className="lg:col-span-4 min-w-0 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Clichés & Photos ({imagingList.length})</h3>
-              {imagingList.length === 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Documents &amp; Clichés ({filteredImaging.length})
+                </h3>
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {(
+                  [
+                    ['all', `Tous (${imagingList.length})`],
+                    [
+                      'documents',
+                      `Documents (${imagingList.filter((i) => DOC_CATS.includes(i.category)).length})`,
+                    ],
+                    [
+                      'radios',
+                      `Photos/Radios (${imagingList.filter((i) => !DOC_CATS.includes(i.category)).length})`,
+                    ],
+                  ] as const
+                ).map(([fId, fLabel]) => (
+                  <button
+                    key={fId}
+                    type="button"
+                    onClick={() => setImagingFilter(fId)}
+                    className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
+                      imagingFilter === fId
+                        ? 'bg-sky-600 text-white'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                    }`}
+                  >
+                    {fLabel}
+                  </button>
+                ))}
+              </div>
+              {filteredImaging.length === 0 ? (
                 <div className="py-10 text-center text-xs text-slate-500 dark:text-slate-400">
                   <Camera className="h-6 w-6 mx-auto text-slate-300 dark:text-slate-600 mb-2" />
-                  Aucun cliché importé. Utilisez le bouton d'import ci-dessus.
+                  Aucun élément dans cette catégorie. Utilisez la caméra ou l&apos;import ci-dessus.
                 </div>
               ) : (
                 <div className="grid grid-cols-2 gap-2">
-                  {imagingList.map((img) => (
+                  {filteredImaging.map((img) => (
                     <div
                       key={img.id}
                       className={`rounded-lg border p-1.5 transition-colors ${
@@ -2308,9 +3830,9 @@ export const PatientsView: React.FC = () => {
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
                 <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
                   <Sliders className="h-4 w-4 text-sky-600 dark:text-sky-400" />
-                  <span>Console d'Analyse & Négatoscope Virtuel</span>
+                  <span>Console d&apos;Analyse &amp; Visionneuse Document</span>
                 </div>
-                <div className="flex flex-wrap items-center gap-3 text-xs">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
                   <label className="flex items-center gap-1.5">
                     <span className="text-slate-500 dark:text-slate-400">Luminosité</span>
                     <input
@@ -2361,21 +3883,86 @@ export const PatientsView: React.FC = () => {
                     <Contrast className="h-3.5 w-3.5" />
                     <span>Inversion</span>
                   </button>
-                  {permissions.canUploadImaging && selectedImage && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAnnotateTargetImage(selectedImage);
-                        setShowQuickCaptureModal(true);
-                      }}
-                      className="inline-flex items-center gap-1 rounded border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/60 px-2.5 py-1 text-xs font-medium text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60"
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                      <span>Annoter</span>
-                    </button>
-                  )}
                 </div>
               </div>
+
+              {selectedImage && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/40 px-3 py-2 text-xs">
+                  <div className="min-w-0">
+                    <p className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {selectedImage.title}
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {selectedImage.category}
+                      {selectedImage.toothRef ? ` · Dent #${selectedImage.toothRef}` : ''}
+                      {` · ${formatDateFR(selectedImage.date)}`}
+                      {selectedImage.notes ? ` · ${selectedImage.notes}` : ''}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handlePrintImagingItem(selectedImage)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
+                    >
+                      <Printer className="h-3 w-3" />
+                      <span>Imprimer A4</span>
+                    </button>
+                    <a
+                      href={selectedImage.dataUrl}
+                      download={`${selectedImage.title.replace(/[^a-zA-Z0-9_-]+/g, '_')}.jpg`}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
+                    >
+                      <Download className="h-3 w-3" />
+                      <span>Télécharger</span>
+                    </a>
+                    {permissions.canUploadImaging && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAnnotateTargetImage(selectedImage);
+                          setCaptureInitialMode(
+                            DOC_CATS.includes(selectedImage.category) ? 'document' : 'imaging'
+                          );
+                          setShowQuickCaptureModal(true);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/60 px-2.5 py-1 text-[11px] font-medium text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60"
+                      >
+                        <Pencil className="h-3 w-3" />
+                        <span>Annoter</span>
+                      </button>
+                    )}
+                    {canEditSelectedImage && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditImagingTarget(selectedImage);
+                          setEditImagingForm({
+                            title: selectedImage.title,
+                            category: selectedImage.category,
+                            toothRef: selectedImage.toothRef || '',
+                            notes: selectedImage.notes || '',
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
+                      >
+                        <Pencil className="h-3 w-3" />
+                        <span>Modifier</span>
+                      </button>
+                    )}
+                    {canDeleteSelectedImage && (
+                      <button
+                        type="button"
+                        onClick={() => setDeleteImagingTarget(selectedImage)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-2.5 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/50"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        <span>Supprimer</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
 
               <div className="flex h-80 items-center justify-center overflow-hidden rounded-lg bg-slate-950 border border-slate-800 p-2">
                 {selectedImage ? (
@@ -2393,7 +3980,7 @@ export const PatientsView: React.FC = () => {
                   />
                 ) : (
                   <p className="text-xs text-slate-400">
-                    Sélectionnez un cliché à gauche pour activer le négatoscope virtuel.
+                    Sélectionnez un document ou cliché à gauche pour l&apos;afficher.
                   </p>
                 )}
               </div>
@@ -2407,7 +3994,8 @@ export const PatientsView: React.FC = () => {
             initialRightId={compareRightId}
           />
         </div>
-      )}
+        );
+      })()}
 
       {activeTab === 'finance' && (
         <div className="space-y-5">
@@ -2502,11 +4090,22 @@ export const PatientsView: React.FC = () => {
                           </p>
                         )}
                       </div>
-                      <div className="text-right font-mono tabular-nums shrink-0">
-                        <p className="font-semibold text-slate-900 dark:text-slate-100">{formatMAD(inv.totalAmount)}</p>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                          Payé : {formatMAD(Number(inv.paidAmount || 0) + Number(inv.insurancePaidAmount || 0))}
-                        </p>
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        <div className="text-right font-mono tabular-nums">
+                          <p className="font-semibold text-slate-900 dark:text-slate-100">{formatMAD(inv.totalAmount)}</p>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            Payé : {formatMAD(Number(inv.paidAmount || 0) + Number(inv.insurancePaidAmount || 0))}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handlePrintInvoice(inv)}
+                          title="Imprimer la facture"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+                        >
+                          <Printer className="h-3 w-3" />
+                          <span>Imprimer</span>
+                        </button>
                       </div>
                     </div>
                   ))}
@@ -3195,6 +4794,7 @@ export const PatientsView: React.FC = () => {
         <QuickImagingCaptureModal
           patient={selectedPatient}
           userUid={user.uid}
+          initialMode={captureInitialMode}
           initialCategory={captureInitialCategory}
           initialToothRef={uploadToothRef}
           initialImageToAnnotate={annotateTargetImage}
@@ -3208,7 +4808,10 @@ export const PatientsView: React.FC = () => {
           onLogActivity={(detail) => {
             void logActivity({
               category: 'clinique',
-              title: `Capture imagerie rapide : ${selectedPatient.firstName} ${selectedPatient.lastName}`,
+              title:
+                captureInitialMode === 'document'
+                  ? `Document scanné : ${selectedPatient.firstName} ${selectedPatient.lastName}`
+                  : `Capture imagerie rapide : ${selectedPatient.firstName} ${selectedPatient.lastName}`,
               detail,
               section: 'patients',
               patientId: selectedPatient.id,
@@ -3377,12 +4980,18 @@ export const PatientsView: React.FC = () => {
 
       {showNoteModal && (
         <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
-          <div className="my-auto w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto">
+          <div className="my-auto w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
-              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">Saisir un acte clinique</h3>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                {editingActId ? "Modifier l'acte clinique" : 'Saisir un acte clinique'}
+              </h3>
               <button
                 type="button"
-                onClick={() => setShowNoteModal(false)}
+                onClick={() => {
+                  setShowNoteModal(false);
+                  setEditingActId(null);
+                  setEditingActSource(null);
+                }}
                 className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
               >
                 <X className="h-4 w-4" />
@@ -3390,20 +4999,24 @@ export const PatientsView: React.FC = () => {
             </div>
             <form onSubmit={handleSaveClinicalNote} className="mt-4 space-y-3 text-xs">
               <div>
-                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Acte du catalogue</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Modèle du catalogue (remplissage rapide)
+                </label>
                 <select
-                  value={noteForm.actName}
+                  value={actsCatalog.some((a) => a.name === noteForm.actName) ? noteForm.actName : ''}
                   onChange={(e) => {
                     const act = actsCatalog.find((a) => a.name === e.target.value);
+                    if (!act) return;
                     setNoteForm({
                       ...noteForm,
-                      actName: e.target.value,
-                      actCode: act?.code || '',
-                      amount: act?.defaultPrice || noteForm.amount,
+                      actName: act.name,
+                      actCode: act.code || '',
+                      amount: act.defaultPrice ?? noteForm.amount,
                     });
                   }}
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
                 >
+                  <option value="">— Libellé personnalisé ou sélectionner un acte —</option>
                   {actsCatalog.map((a) => (
                     <option key={a.id} value={a.name}>
                       {permissions.canViewFinancialTotals
@@ -3413,6 +5026,74 @@ export const PatientsView: React.FC = () => {
                   ))}
                 </select>
               </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Code</label>
+                  <input
+                    value={noteForm.actCode}
+                    onChange={(e) => setNoteForm({ ...noteForm, actCode: e.target.value })}
+                    placeholder="C01"
+                    maxLength={30}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div className="sm:col-span-3">
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Libellé de l&apos;acte *
+                  </label>
+                  <input
+                    required
+                    value={noteForm.actName}
+                    onChange={(e) => setNoteForm({ ...noteForm, actName: e.target.value })}
+                    maxLength={150}
+                    placeholder="Ex: Détartrage complet, Couronne zircone..."
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div className="min-w-0">
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Date</label>
+                  <input
+                    type="date"
+                    required
+                    value={noteForm.date}
+                    onChange={(e) => setNoteForm({ ...noteForm, date: e.target.value })}
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div className="min-w-0">
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Date de réalisation
+                  </label>
+                  <input
+                    type="date"
+                    value={noteForm.realizationDate}
+                    onChange={(e) => setNoteForm({ ...noteForm, realizationDate: e.target.value })}
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Statut</label>
+                  <select
+                    value={noteForm.status}
+                    onChange={(e) =>
+                      setNoteForm({
+                        ...noteForm,
+                        status: e.target.value as 'En attente' | 'En cours' | 'Fini',
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                  >
+                    <option value="En attente">En attente</option>
+                    <option value="En cours">En cours</option>
+                    <option value="Fini">Fini</option>
+                  </select>
+                </div>
+              </div>
+
               <div className={`grid grid-cols-1 ${permissions.canViewFinancialTotals ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-2.5`}>
                 <div>
                   <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Dent(s) (FDI)</label>
@@ -3438,6 +5119,7 @@ export const PatientsView: React.FC = () => {
                     <input
                       type="number"
                       min={0}
+                      step="any"
                       value={noteForm.amount}
                       onChange={(e) => setNoteForm({ ...noteForm, amount: Number(e.target.value) })}
                       className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
@@ -3445,26 +5127,45 @@ export const PatientsView: React.FC = () => {
                   </div>
                 )}
               </div>
-              {(() => {
-                const multiTeeth = noteForm.tooth
-                  .split(/[\s,;]+/)
-                  .map((t) => t.trim())
-                  .filter(Boolean);
-                if (multiTeeth.length <= 1) return null;
-                return (
-                  <label className="flex items-start gap-2 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/50 p-2.5 text-[11px] text-slate-700 dark:text-slate-200 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={splitActPerTooth}
-                      onChange={(e) => setSplitActPerTooth(e.target.checked)}
-                      className="mt-0.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
-                    />
-                    <span>
-                      Créer une ligne d&apos;acte distincte pour chacune des <strong>{multiTeeth.length} dents</strong> ({multiTeeth.join(', ')}) au tarif unitaire de {formatMAD(Number(noteForm.amount) || 0)}.
-                    </span>
-                  </label>
-                );
-              })()}
+
+              {actualRole === 'titulaire' && practitioners.length > 0 && (
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Praticien</label>
+                  <select
+                    value={noteForm.practitionerId}
+                    onChange={(e) => setNoteForm({ ...noteForm, practitionerId: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                  >
+                    {practitioners.map((pr) => (
+                      <option key={pr.uid} value={pr.uid}>
+                        {pr.displayName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {!editingActId &&
+                (() => {
+                  const multiTeeth = noteForm.tooth
+                    .split(/[\s,;]+/)
+                    .map((t) => t.trim())
+                    .filter(Boolean);
+                  if (multiTeeth.length <= 1) return null;
+                  return (
+                    <label className="flex items-start gap-2 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/50 p-2.5 text-[11px] text-slate-700 dark:text-slate-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={splitActPerTooth}
+                        onChange={(e) => setSplitActPerTooth(e.target.checked)}
+                        className="mt-0.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                      />
+                      <span>
+                        Créer une ligne d&apos;acte distincte pour chacune des <strong>{multiTeeth.length} dents</strong> ({multiTeeth.join(', ')}) au tarif unitaire de {formatMAD(Number(noteForm.amount) || 0)}.
+                      </span>
+                    </label>
+                  );
+                })()}
               <div>
                 <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Matériaux utilisés</label>
                 <input
@@ -3475,7 +5176,7 @@ export const PatientsView: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Compte-rendu d'intervention</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Compte-rendu d&apos;intervention</label>
                 <textarea
                   rows={3}
                   value={noteForm.report}
@@ -3487,7 +5188,11 @@ export const PatientsView: React.FC = () => {
                 <button
                   type="button"
                   disabled={savingNote}
-                  onClick={() => setShowNoteModal(false)}
+                  onClick={() => {
+                    setShowNoteModal(false);
+                    setEditingActId(null);
+                    setEditingActSource(null);
+                  }}
                   className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
                 >
                   Annuler
@@ -3497,13 +5202,442 @@ export const PatientsView: React.FC = () => {
                   disabled={savingNote}
                   className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
                 >
-                  {savingNote ? 'Enregistrement...' : "Enregistrer l'acte"}
+                  {savingNote
+                    ? 'Enregistrement...'
+                    : editingActId
+                    ? 'Enregistrer les modifications'
+                    : "Enregistrer l'acte"}
                 </button>
               </div>
             </form>
           </div>
         </div>
       )}
+
+      {payActTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto"
+          onClick={() => !savingActPayment && setPayActTarget(null)}
+        >
+          <div
+            className="my-auto w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Encaisser un paiement pour l&apos;acte
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {payActTarget.actName}
+                  {payActTarget.tooth ? ` · Dent #${payActTarget.tooth}` : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={savingActPayment}
+                onClick={() => setPayActTarget(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-3 grid grid-cols-3 gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 p-3 text-xs tabular-nums">
+              <div>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400 block">Honoraires</span>
+                <strong className="font-mono text-slate-900 dark:text-slate-100">
+                  {formatMAD(payActTarget.price)}
+                </strong>
+              </div>
+              <div>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400 block">Déjà reçu</span>
+                <strong className="font-mono text-emerald-700 dark:text-emerald-400">
+                  {formatMAD(payActTarget.receivedAmount)}
+                </strong>
+              </div>
+              <div>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400 block">Reste dû</span>
+                <strong className="font-mono text-rose-700 dark:text-rose-400">
+                  {formatMAD(payActTarget.remainingAmount)}
+                </strong>
+              </div>
+            </div>
+
+            <form onSubmit={(e) => void handleSaveActPayment(e, false)} className="mt-4 space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Montant (MAD) *
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    step="any"
+                    required
+                    value={actPayForm.amount}
+                    onChange={(e) => setActPayForm({ ...actPayForm, amount: Number(e.target.value) })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Mode de règlement
+                  </label>
+                  <select
+                    value={actPayForm.method}
+                    onChange={(e) =>
+                      setActPayForm({ ...actPayForm, method: e.target.value as PaymentMethod })
+                    }
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                  >
+                    <option value="Espèces">Espèces</option>
+                    <option value="Carte bancaire">Carte bancaire</option>
+                    <option value="Virement">Virement</option>
+                    <option value="Chèque">Chèque</option>
+                  </select>
+                </div>
+                <div className="min-w-0">
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Date d&apos;encaissement
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={actPayForm.date}
+                    onChange={(e) => setActPayForm({ ...actPayForm, date: e.target.value })}
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+                  />
+                </div>
+              </div>
+
+              {actPayForm.method === 'Chèque' && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-200 dark:border-slate-700">
+                  <input
+                    required
+                    placeholder="N° Chèque"
+                    value={actPayForm.chequeNumber}
+                    onChange={(e) => setActPayForm({ ...actPayForm, chequeNumber: e.target.value })}
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-1.5 font-mono"
+                  />
+                  <input
+                    required
+                    placeholder="Banque"
+                    value={actPayForm.bankName}
+                    onChange={(e) => setActPayForm({ ...actPayForm, bankName: e.target.value })}
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-1.5"
+                  />
+                  <input
+                    type="date"
+                    value={actPayForm.chequeDepositDate}
+                    onChange={(e) =>
+                      setActPayForm({ ...actPayForm, chequeDepositDate: e.target.value })
+                    }
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                <select
+                  value={actPayForm.payerType}
+                  onChange={(e) =>
+                    setActPayForm({
+                      ...actPayForm,
+                      payerType: e.target.value as 'Patient' | 'Mutuelle',
+                    })
+                  }
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                >
+                  <option value="Patient">Règlement Patient</option>
+                  <option value="Mutuelle">Remboursement Mutuelle</option>
+                </select>
+                <label className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={actPayForm.isAdvance}
+                    onChange={(e) => setActPayForm({ ...actPayForm, isAdvance: e.target.checked })}
+                  />
+                  <span>Acompte / Avance</span>
+                </label>
+              </div>
+
+              <input
+                placeholder="Notes ou référence du règlement..."
+                value={actPayForm.notes}
+                onChange={(e) => setActPayForm({ ...actPayForm, notes: e.target.value })}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+              />
+
+              {!payActTarget.linkedInvoice && (
+                <p className="rounded-lg bg-sky-50 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-800 px-3 py-2 text-[11px] text-sky-800 dark:text-sky-200">
+                  Une facture numérotée sera automatiquement associée à cet acte lors de l&apos;encaissement.
+                </p>
+              )}
+
+              <div className="flex flex-wrap-reverse sm:flex-nowrap justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={savingActPayment}
+                  onClick={() => setPayActTarget(null)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="button"
+                  disabled={savingActPayment}
+                  onClick={(e) => void handleSaveActPayment(e, true)}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-600 bg-emerald-50 dark:bg-emerald-950/40 px-3.5 py-2 font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 disabled:opacity-60"
+                >
+                  <Printer className="h-3.5 w-3.5" />
+                  <span>Valider &amp; Imprimer reçu</span>
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingActPayment}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 font-medium text-white hover:bg-emerald-700 disabled:opacity-60"
+                >
+                  <CreditCard className="h-3.5 w-3.5" />
+                  <span>{savingActPayment ? 'Validation...' : 'Valider le paiement'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {deleteActTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-4"
+          onClick={() => !deletingAct && setDeleteActTarget(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xl space-y-4 text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-400">
+                  <Trash2 className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Supprimer cet acte clinique ?
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Cette action retirera l&apos;acte du dossier patient.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={deletingAct}
+                onClick={() => setDeleteActTarget(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 p-3 space-y-1">
+              <p className="font-semibold text-slate-900 dark:text-slate-100">
+                {deleteActTarget.actName}
+              </p>
+              <p className="text-slate-600 dark:text-slate-300">
+                {deleteActTarget.date ? formatDateFR(deleteActTarget.date) : 'Date non définie'}
+                {deleteActTarget.tooth ? ` · Dent #${deleteActTarget.tooth}` : ''}
+                {permissions.canViewFinancialTotals ? ` · ${formatMAD(deleteActTarget.price)}` : ''}
+              </p>
+              {deleteActTarget.linkedInvoiceNumber && (
+                <p className="text-amber-700 dark:text-amber-400 pt-1">
+                  Note : la facture associée ({deleteActTarget.linkedInvoiceNumber}) restera consultable dans Factures.
+                </p>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={deletingAct}
+                onClick={() => setDeleteActTarget(null)}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
+              >
+                Annuler
+              </button>
+              <button
+                type="button"
+                disabled={deletingAct}
+                onClick={() => void handleConfirmDeleteAct()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-4 py-2 font-medium text-white hover:bg-rose-700 disabled:opacity-60"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>{deletingAct ? 'Suppression...' : 'Confirmer la suppression'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modale Modifier un document / cliché */}
+      {editImagingTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-4"
+          onClick={() => !savingImagingEdit && setEditImagingTarget(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xl space-y-4 text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Modifier les informations du document
+              </h3>
+              <button
+                type="button"
+                disabled={savingImagingEdit}
+                onClick={() => setEditImagingTarget(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveImagingEdit} className="space-y-3">
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Titre / Libellé *
+                </label>
+                <input
+                  required
+                  maxLength={150}
+                  value={editImagingForm.title}
+                  onChange={(e) => setEditImagingForm({ ...editImagingForm, title: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Catégorie
+                  </label>
+                  <select
+                    value={editImagingForm.category}
+                    onChange={(e) =>
+                      setEditImagingForm({
+                        ...editImagingForm,
+                        category: e.target.value as ImagingCategory,
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                  >
+                    <option value="Photo Clinique">Photo Clinique</option>
+                    <option value="Cliché Intra-oral">Cliché Intra-oral</option>
+                    <option value="Panoramique">Panoramique</option>
+                    <option value="Rétro-alvéolaire">Rétro-alvéolaire</option>
+                    <option value="Téléradiographie">Téléradiographie</option>
+                    <option value="Photo Avant">Photo Avant</option>
+                    <option value="Photo Après">Photo Après</option>
+                    <option value="Ordonnance">Ordonnance</option>
+                    <option value="Rapport médical">Rapport médical</option>
+                    <option value="Compte-rendu">Compte-rendu</option>
+                    <option value="Feuille de soins">Feuille de soins</option>
+                    <option value="Document">Document</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Dent réf. (optionnel)
+                  </label>
+                  <input
+                    maxLength={30}
+                    value={editImagingForm.toothRef}
+                    onChange={(e) => setEditImagingForm({ ...editImagingForm, toothRef: e.target.value })}
+                    placeholder="Ex: 16"
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Observations / Notes
+                </label>
+                <textarea
+                  rows={2}
+                  maxLength={400}
+                  value={editImagingForm.notes}
+                  onChange={(e) => setEditImagingForm({ ...editImagingForm, notes: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={savingImagingEdit}
+                  onClick={() => setEditImagingTarget(null)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-3.5 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingImagingEdit}
+                  className="rounded-lg bg-sky-600 px-4 py-2 font-semibold text-white hover:bg-sky-700 disabled:opacity-60"
+                >
+                  {savingImagingEdit ? 'Enregistrement...' : 'Confirmer la modification'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <ConfirmActionModal
+        open={Boolean(deletePatientTarget)}
+        title="Supprimer ce dossier patient ?"
+        subtitle={
+          deletePatientTarget
+            ? `${deletePatientTarget.firstName} ${deletePatientTarget.lastName} · ${deletePatientTarget.fileNumber}`
+            : undefined
+        }
+        description="Cette action supprime définitivement la fiche patient de l'annuaire actif."
+        tone="danger"
+        confirmLabel="Confirmer la suppression"
+        busy={deletingPatient}
+        onConfirm={handleConfirmDeletePatient}
+        onCancel={() => setDeletePatientTarget(null)}
+      />
+
+      <ConfirmActionModal
+        open={Boolean(deleteImagingTarget)}
+        title="Supprimer ce document / cliché ?"
+        subtitle={
+          deleteImagingTarget
+            ? `${deleteImagingTarget.category} · ${deleteImagingTarget.title}`
+            : undefined
+        }
+        description="Le fichier scanné ou cliché sera retiré définitivement du dossier patient."
+        tone="danger"
+        confirmLabel="Confirmer la suppression"
+        busy={deletingImaging}
+        onConfirm={handleConfirmDeleteImaging}
+        onCancel={() => setDeleteImagingTarget(null)}
+      />
+
+      <ConfirmActionModal
+        open={Boolean(confirmFinishActTarget)}
+        title="Confirmer la réalisation de cet acte ?"
+        subtitle={
+          confirmFinishActTarget
+            ? `${confirmFinishActTarget.actName}${confirmFinishActTarget.tooth ? ` · Dent #${confirmFinishActTarget.tooth}` : ''}`
+            : undefined
+        }
+        description="Le statut de cet acte clinique passera à « Fini » dans le dossier patient."
+        tone="primary"
+        confirmLabel="Confirmer (Fini)"
+        busy={confirmingFinishAct}
+        onConfirm={handleConfirmMarkActFini}
+        onCancel={() => setConfirmFinishActTarget(null)}
+      />
     </div>
   );
 };
@@ -3605,13 +5739,13 @@ const PatientModal: React.FC<PatientModalProps> = ({
               className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
             />
           </div>
-          <div>
+          <div className="min-w-0">
             <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Date de naissance</label>
             <input
               type="date"
               value={form.birthDate}
               onChange={(e) => setForm({ ...form, birthDate: e.target.value })}
-              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+              className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
             />
           </div>
           <div>

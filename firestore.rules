@@ -173,7 +173,7 @@ service cloud.firestore {
         && data.keys().hasOnly(['patientId', 'title', 'category', 'toothRef', 'date', 'dataUrl', 'notes', 'uploadedBy', 'createdAt'])
         && isValidId(data.patientId)
         && isValidNonEmptyString(data.title, 150)
-        && data.category in ['Photo Clinique', 'Cliché Intra-oral', 'Panoramique', 'Rétro-alvéolaire', 'Téléradiographie', 'Photo Avant', 'Photo Après', 'Document']
+        && data.category in ['Photo Clinique', 'Cliché Intra-oral', 'Panoramique', 'Rétro-alvéolaire', 'Téléradiographie', 'Photo Avant', 'Photo Après', 'Ordonnance', 'Rapport médical', 'Compte-rendu', 'Feuille de soins', 'Document']
         && (!('toothRef' in data) || isValidOptionalString(data.toothRef, 30))
         && isValidNonEmptyString(data.date, 20)
         && isValidNonEmptyString(data.dataUrl, 900000)
@@ -184,9 +184,10 @@ service cloud.firestore {
 
     function isValidClinicalNote(data) {
       return data.keys().hasAll(['patientId', 'date', 'practitionerId', 'practitionerName', 'actName', 'amount', 'billed', 'createdBy', 'createdAt'])
-        && data.keys().hasOnly(['patientId', 'date', 'practitionerId', 'practitionerName', 'tooth', 'faces', 'actCode', 'actName', 'materials', 'report', 'amount', 'billed', 'createdBy', 'createdAt'])
+        && data.keys().hasOnly(['patientId', 'date', 'realizationDate', 'practitionerId', 'practitionerName', 'tooth', 'faces', 'actCode', 'actName', 'materials', 'report', 'amount', 'status', 'paidAmount', 'invoiceId', 'billed', 'createdBy', 'createdAt', 'updatedAt'])
         && isValidId(data.patientId)
         && isValidNonEmptyString(data.date, 30)
+        && (!('realizationDate' in data) || isValidOptionalString(data.realizationDate, 30))
         && isValidOptionalString(data.practitionerId, 128)
         && isValidNonEmptyString(data.practitionerName, 120)
         && (!('tooth' in data) || isValidOptionalString(data.tooth, 20))
@@ -196,9 +197,13 @@ service cloud.firestore {
         && (!('materials' in data) || isValidOptionalString(data.materials, 200))
         && (!('report' in data) || isValidOptionalString(data.report, 1000))
         && data.amount is number && data.amount >= 0
+        && (!('status' in data) || data.status in ['En attente', 'En cours', 'Fini'])
+        && (!('paidAmount' in data) || (data.paidAmount is number && data.paidAmount >= 0))
+        && (!('invoiceId' in data) || isValidOptionalString(data.invoiceId, 128))
         && data.billed is bool
         && isValidId(data.createdBy)
-        && data.createdAt is timestamp;
+        && data.createdAt is timestamp
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
     function isValidAppointment(data) {
@@ -277,13 +282,14 @@ service cloud.firestore {
 
     function isValidInvoice(data) {
       return data.keys().hasAll(['invoiceNumber', 'patientId', 'patientName', 'practitionerId', 'issueDate', 'items', 'totalAmount', 'insuranceShare', 'patientShare', 'paidAmount', 'status', 'createdBy', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['invoiceNumber', 'patientId', 'patientName', 'practitionerId', 'practitionerName', 'planId', 'issueDate', 'dueDate', 'items', 'totalAmount', 'insuranceType', 'insuranceShare', 'patientShare', 'paidAmount', 'insurancePaidAmount', 'status', 'insuranceClaimStatus', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['invoiceNumber', 'patientId', 'patientName', 'practitionerId', 'practitionerName', 'planId', 'actId', 'issueDate', 'dueDate', 'items', 'totalAmount', 'insuranceType', 'insuranceShare', 'patientShare', 'paidAmount', 'insurancePaidAmount', 'status', 'insuranceClaimStatus', 'createdBy', 'createdAt', 'updatedAt'])
         && isValidNonEmptyString(data.invoiceNumber, 40)
         && isValidId(data.patientId)
         && isValidNonEmptyString(data.patientName, 150)
         && isValidOptionalString(data.practitionerId, 128)
         && (!('practitionerName' in data) || isValidOptionalString(data.practitionerName, 120))
         && (!('planId' in data) || isValidOptionalString(data.planId, 128))
+        && (!('actId' in data) || isValidOptionalString(data.actId, 128))
         && isValidNonEmptyString(data.issueDate, 20)
         && (!('dueDate' in data) || isValidOptionalString(data.dueDate, 20))
         && data.items is list && data.items.size() <= 40
@@ -303,12 +309,13 @@ service cloud.firestore {
 
     function isValidPayment(data) {
       return data.keys().hasAll(['receiptNumber', 'invoiceId', 'patientId', 'patientName', 'practitionerId', 'date', 'amount', 'method', 'payerType', 'isAdvance', 'createdBy', 'createdAt'])
-        && data.keys().hasOnly(['receiptNumber', 'invoiceId', 'patientId', 'patientName', 'practitionerId', 'date', 'amount', 'method', 'payerType', 'isAdvance', 'chequeNumber', 'bankName', 'chequeDepositDate', 'notes', 'createdBy', 'createdAt'])
+        && data.keys().hasOnly(['receiptNumber', 'invoiceId', 'patientId', 'patientName', 'practitionerId', 'practitionerName', 'date', 'amount', 'method', 'payerType', 'isAdvance', 'chequeNumber', 'bankName', 'chequeDepositDate', 'actCode', 'actName', 'actFees', 'previousPayment', 'remainingBalance', 'actIdRef', 'notes', 'createdBy', 'createdAt'])
         && isValidNonEmptyString(data.receiptNumber, 40)
         && isValidId(data.invoiceId)
         && isValidId(data.patientId)
         && isValidNonEmptyString(data.patientName, 150)
         && isValidOptionalString(data.practitionerId, 128)
+        && (!('practitionerName' in data) || isValidOptionalString(data.practitionerName, 120))
         && isValidNonEmptyString(data.date, 20)
         && data.amount is number && data.amount != 0
         && data.method in ['Espèces', 'Carte bancaire', 'Virement', 'Chèque', 'Solde Portefeuille']
@@ -317,6 +324,12 @@ service cloud.firestore {
         && (!('chequeNumber' in data) || isValidOptionalString(data.chequeNumber, 60))
         && (!('bankName' in data) || isValidOptionalString(data.bankName, 80))
         && (!('chequeDepositDate' in data) || isValidOptionalString(data.chequeDepositDate, 20))
+        && (!('actCode' in data) || isValidOptionalString(data.actCode, 30))
+        && (!('actName' in data) || isValidOptionalString(data.actName, 150))
+        && (!('actFees' in data) || (data.actFees is number && data.actFees >= 0))
+        && (!('previousPayment' in data) || (data.previousPayment is number && data.previousPayment >= 0))
+        && (!('remainingBalance' in data) || (data.remainingBalance is number && data.remainingBalance >= 0))
+        && (!('actIdRef' in data) || isValidOptionalString(data.actIdRef, 128))
         && (!('notes' in data) || isValidOptionalString(data.notes, 250))
         && isValidId(data.createdBy)
         && data.createdAt is timestamp;
@@ -587,11 +600,11 @@ service cloud.firestore {
 
       match /imaging/{imageId} {
         allow get: if isValidId(patientId) && isValidId(imageId) && (
-          isTitulaire() || isAssistant()
+          isTitulaire() || isAssistant() || isSecretaire()
           || (isCollaborateur() && get(/databases/$(database)/documents/patients/$(patientId)).data.assignedPractitionerId == request.auth.uid)
         );
         allow list: if isValidId(patientId) && resource.data.patientId == patientId && (
-          isTitulaire() || isAssistant()
+          isTitulaire() || isAssistant() || isSecretaire()
           || (isCollaborateur() && get(/databases/$(database)/documents/patients/$(patientId)).data.assignedPractitionerId == request.auth.uid)
         );
         allow create: if isValidId(patientId) && isValidId(imageId)
@@ -601,7 +614,7 @@ service cloud.firestore {
           && incoming().uploadedBy == request.auth.uid
           && incoming().createdAt == request.time
           && (
-            isTitulaire() || isAssistant()
+            isTitulaire() || isAssistant() || isSecretaire()
             || (isCollaborateur() && get(/databases/$(database)/documents/patients/$(patientId)).data.assignedPractitionerId == request.auth.uid)
           );
         allow update: if isValidId(patientId) && isValidId(imageId)
@@ -609,9 +622,15 @@ service cloud.firestore {
           && incoming().patientId == existing().patientId
           && incoming().uploadedBy == existing().uploadedBy
           && incoming().createdAt == existing().createdAt
-          && isTitulaire()
+          && (
+            isTitulaire() || isAssistant() || isSecretaire()
+            || (isCollaborateur() && get(/databases/$(database)/documents/patients/$(patientId)).data.assignedPractitionerId == request.auth.uid)
+          )
           && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'toothRef', 'notes']);
-        allow delete: if isValidId(patientId) && isValidId(imageId) && isTitulaire();
+        allow delete: if isValidId(patientId) && isValidId(imageId) && (
+          isTitulaire()
+          || ((isCollaborateur() || isSecretaire() || isAssistant()) && existing().uploadedBy == request.auth.uid)
+        );
       }
 
       match /clinicalNotes/{noteId} {
@@ -632,15 +651,35 @@ service cloud.firestore {
           && (
             isTitulaire() || isAssistant()
             || (isCollaborateur() && get(/databases/$(database)/documents/patients/$(patientId)).data.assignedPractitionerId == request.auth.uid)
+            || (isSecretaire() && noteId.matches('^csv_act_.*'))
           );
         allow update: if isValidId(patientId) && isValidId(noteId)
           && isValidClinicalNote(incoming())
           && incoming().patientId == existing().patientId
           && incoming().createdBy == existing().createdBy
           && incoming().createdAt == existing().createdAt
-          && (isTitulaire() || isSecretaire())
-          && incoming().diff(existing()).affectedKeys().hasOnly(['billed', 'report']);
-        allow delete: if isValidId(patientId) && isValidId(noteId) && isTitulaire();
+          && (
+            (
+              isTitulaire()
+              && incoming().diff(existing()).affectedKeys().hasOnly(['date', 'realizationDate', 'practitionerId', 'practitionerName', 'tooth', 'faces', 'actCode', 'actName', 'materials', 'report', 'amount', 'status', 'paidAmount', 'invoiceId', 'billed', 'updatedAt'])
+            )
+            || (
+              isCollaborateur()
+              && (
+                existing().createdBy == request.auth.uid
+                || get(/databases/$(database)/documents/patients/$(patientId)).data.assignedPractitionerId == request.auth.uid
+              )
+              && incoming().diff(existing()).affectedKeys().hasOnly(['date', 'realizationDate', 'tooth', 'faces', 'actCode', 'actName', 'materials', 'report', 'amount', 'status', 'updatedAt'])
+            )
+            || (
+              isSecretaire()
+              && incoming().diff(existing()).affectedKeys().hasOnly(['billed', 'paidAmount', 'invoiceId', 'report', 'status', 'updatedAt'])
+            )
+          );
+        allow delete: if isValidId(patientId) && isValidId(noteId) && (
+          isTitulaire()
+          || (isCollaborateur() && existing().createdBy == request.auth.uid)
+        );
       }
     }
 
@@ -793,7 +832,7 @@ service cloud.firestore {
         && incoming().receiptNumber == existing().receiptNumber
         && incoming().createdBy == existing().createdBy
         && incoming().createdAt == existing().createdAt
-        && incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'chequeDepositDate']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['date', 'method', 'chequeNumber', 'bankName', 'chequeDepositDate', 'notes', 'patientName']);
       allow delete: if isValidId(paymentId) && isTitulaire();
     }
 
@@ -845,7 +884,7 @@ service cloud.firestore {
         && isValidMedicalDocument(incoming())
         && incoming().createdBy == existing().createdBy
         && incoming().createdAt == existing().createdAt
-        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'prescriptions', 'bodyText']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'prescriptions', 'bodyText', 'patientName']);
       allow delete: if isValidId(docId) && isTitulaire();
     }
 
@@ -872,16 +911,20 @@ service cloud.firestore {
           || (isCollaborateur() && incoming().practitionerId == request.auth.uid)
         );
       allow update: if isValidId(recallId)
-        && (
-          isTitulaire()
-          || isSecretaire()
-          || (isCollaborateur() && existing().practitionerId == request.auth.uid)
-        )
         && isValidRecall(incoming())
         && incoming().createdBy == existing().createdBy
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['channel', 'status', 'deliveryStatus', 'providerMessageId', 'lastSentAt', 'dueDate', 'notes', 'updatedAt']);
+        && (
+          (
+            isTitulaire()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['channel', 'status', 'deliveryStatus', 'providerMessageId', 'lastSentAt', 'dueDate', 'reason', 'notes', 'patientName', 'patientPhone', 'updatedAt'])
+          )
+          || (
+            (isSecretaire() || (isCollaborateur() && existing().practitionerId == request.auth.uid))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['channel', 'status', 'deliveryStatus', 'providerMessageId', 'lastSentAt', 'dueDate', 'reason', 'notes', 'updatedAt'])
+          )
+        );
       allow delete: if isValidId(recallId) && isTitulaire();
     }
 

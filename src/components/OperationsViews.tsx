@@ -19,11 +19,13 @@ import {
   MessageSquare,
   Minimize2,
   Monitor,
+  Pencil,
   Phone,
   Plus,
   Printer,
   RefreshCw,
   RotateCcw,
+  ScanLine,
   Search,
   Send,
   Server,
@@ -38,6 +40,8 @@ import { useClinic } from '../context/ClinicContext';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { useFullscreen } from '../hooks/useFullscreen';
 import { AccessDeniedView } from './AccessDeniedView';
+import { ConfirmActionModal } from './ConfirmActionModal';
+import { QuickImagingCaptureModal } from './QuickImagingCaptureModal';
 import {
   clearWebhookDiagnostics,
   clearWhatsAppServerConfig,
@@ -73,25 +77,47 @@ import {
 } from '../lib/smsReminders';
 import {
   canAccessSection,
+  CashClosure,
   Expense,
   InventoryItem,
   LabOrder,
   LabOrderStatus,
   MedicalDocType,
+  MedicalDocument,
   PrescriptionLine,
   ROLE_LABELS,
+  StaffMember,
   StaffRole,
+  StockMovement,
 } from '../types/dental';
 
 // ============================================================================
 // MODULE 6 : SUIVI DES TRAVAUX DE LABORATOIRE (PROTHÈSES)
 // ============================================================================
 export const LabOrdersView: React.FC = () => {
-  const { user, activeRole, staffProfile, patients, labOrders, permissions, saveRecord, openPatientFile, showToast } = useClinic();
+  const {
+    user,
+    activeRole,
+    actualRole,
+    staffProfile,
+    patients,
+    labOrders,
+    permissions,
+    saveRecord,
+    removeRecord,
+    openPatientFile,
+    showToast,
+  } = useClinic();
   const [showModal, setShowModal] = useState(false);
   const [labSearch, setLabSearch] = useState('');
   const [savingLabOrder, setSavingLabOrder] = useState(false);
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
+  const [editingOrder, setEditingOrder] = useState<LabOrder | null>(null);
+  const [savingEditOrder, setSavingEditOrder] = useState(false);
+  const [confirmFitOrder, setConfirmFitOrder] = useState<LabOrder | null>(null);
+  const [confirmSupplierPaidOrder, setConfirmSupplierPaidOrder] = useState<LabOrder | null>(null);
+  const [deleteOrderTarget, setDeleteOrderTarget] = useState<LabOrder | null>(null);
+  const [deletingOrder, setDeletingOrder] = useState(false);
   const [form, setForm] = useState({
     patientId: '',
     labName: 'Laboratoire Atlas Prothèse',
@@ -102,6 +128,18 @@ export const LabOrdersView: React.FC = () => {
     dueDate: todayISO(),
     nextAppointmentDate: todayISO(),
     labCost: 900,
+    supplierInvoiceRef: '',
+    notes: '',
+  });
+  const [editOrderForm, setEditOrderForm] = useState({
+    labName: '',
+    prosthesisType: 'Zircone' as LabOrder['prosthesisType'],
+    shadeVita: '',
+    teeth: '',
+    impressionType: 'Fichier numérique STL' as 'Empreinte physique' | 'Fichier numérique STL',
+    dueDate: '',
+    nextAppointmentDate: '',
+    labCost: 0,
     supplierInvoiceRef: '',
     notes: '',
   });
@@ -173,6 +211,55 @@ export const LabOrdersView: React.FC = () => {
     }
   };
 
+  const openEditLabOrder = (o: LabOrder) => {
+    setEditOrderForm({
+      labName: o.labName || '',
+      prosthesisType: o.prosthesisType || 'Zircone',
+      shadeVita: o.shadeVita || '',
+      teeth: o.teeth || '',
+      impressionType: o.impressionType || 'Fichier numérique STL',
+      dueDate: o.returnDate || o.dueDate || '',
+      nextAppointmentDate: o.fittingDate || o.nextAppointmentDate || '',
+      labCost: Number(o.labCost) || 0,
+      supplierInvoiceRef: o.supplierInvoiceRef || '',
+      notes: o.notes || '',
+    });
+    setEditingOrder(o);
+  };
+
+  const handleSaveEditLabOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingOrder || !permissions.canManageLabOrders || savingEditOrder) return;
+    if (actualRole === 'titulaire' && !editOrderForm.labName.trim()) {
+      showToast('Veuillez saisir le nom du laboratoire.', 'error');
+      return;
+    }
+    setSavingEditOrder(true);
+    try {
+      const baseUpdate: Record<string, unknown> = {
+        dueDate: editOrderForm.dueDate,
+        nextAppointmentDate: editOrderForm.nextAppointmentDate,
+        labCost: Math.max(0, Number(editOrderForm.labCost) || 0),
+        supplierInvoiceRef: editOrderForm.supplierInvoiceRef.trim().slice(0, 60),
+        notes: editOrderForm.notes.trim().slice(0, 400),
+      };
+      if (actualRole === 'titulaire') {
+        baseUpdate.labName = editOrderForm.labName.trim().slice(0, 120);
+        baseUpdate.prosthesisType = editOrderForm.prosthesisType;
+        baseUpdate.shadeVita = editOrderForm.shadeVita.trim().slice(0, 20);
+        baseUpdate.teeth = editOrderForm.teeth.trim().slice(0, 60);
+        baseUpdate.impressionType = editOrderForm.impressionType;
+      }
+      await saveRecord('labOrders', editingOrder.id, baseUpdate, false);
+      setEditingOrder(null);
+      showToast('Fiche prothétique mise à jour.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erreur lors de la modification de la fiche prothétique.', 'error');
+    } finally {
+      setSavingEditOrder(false);
+    }
+  };
+
   const updateOrderStatus = async (order: LabOrder, status: LabOrderStatus) => {
     if (!permissions.canManageLabOrders || busyOrderId === order.id) return;
     setBusyOrderId(order.id);
@@ -186,7 +273,7 @@ export const LabOrdersView: React.FC = () => {
     }
   };
 
-  const toggleSupplierPaid = async (order: LabOrder) => {
+  const executeToggleSupplierPaid = async (order: LabOrder) => {
     if (!permissions.canManageLabOrders || busyOrderId === order.id) return;
     setBusyOrderId(order.id);
     try {
@@ -204,6 +291,20 @@ export const LabOrdersView: React.FC = () => {
       showToast(err instanceof Error ? err.message : 'Erreur lors de la mise à jour du paiement labo.', 'error');
     } finally {
       setBusyOrderId(null);
+    }
+  };
+
+  const handleConfirmDeleteLabOrder = async () => {
+    if (!deleteOrderTarget || actualRole !== 'titulaire' || deletingOrder) return;
+    setDeletingOrder(true);
+    try {
+      await removeRecord('labOrders', deleteOrderTarget.id);
+      setDeleteOrderTarget(null);
+      showToast('Fiche prothétique supprimée.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Impossible de supprimer cette fiche prothétique.', 'error');
+    } finally {
+      setDeletingOrder(false);
     }
   };
 
@@ -272,12 +373,15 @@ export const LabOrdersView: React.FC = () => {
                 <th className="px-3 py-3 font-medium text-center">Payé</th>
                 <th className="px-3 py-3 font-medium">Statut</th>
                 <th className="px-3 py-3 font-medium">Observation</th>
+                {(permissions.canManageLabOrders || actualRole === 'titulaire') && (
+                  <th className="px-3 py-3 font-medium text-right">Actions</th>
+                )}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
               {filteredLabOrders.length === 0 ? (
                 <tr>
-                  <td colSpan={14} className="px-4 py-10 text-center text-xs text-slate-500 dark:text-slate-400 whitespace-normal">
+                  <td colSpan={permissions.canManageLabOrders || actualRole === 'titulaire' ? 15 : 14} className="px-4 py-10 text-center text-xs text-slate-500 dark:text-slate-400 whitespace-normal">
                     {labOrders.length === 0
                       ? 'Aucune prothèse enregistrée dans le fichier importé (protheses_5a69e534.csv contient 0 ligne de données). Cliquez sur « Nouvelle Fiche Prothétique » pour ajouter une commande.'
                       : 'Aucune commande prothétique ne correspond à votre recherche.'}
@@ -351,7 +455,7 @@ export const LabOrdersView: React.FC = () => {
                         <button
                           type="button"
                           disabled={!permissions.canManageLabOrders || busyOrderId === o.id}
-                          onClick={() => void toggleSupplierPaid(o)}
+                          onClick={() => setConfirmSupplierPaidOrder(o)}
                           className={`rounded-lg px-2.5 py-1 text-[11px] font-medium border disabled:opacity-60 disabled:cursor-not-allowed ${
                             o.supplierPaid
                               ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300'
@@ -387,6 +491,47 @@ export const LabOrdersView: React.FC = () => {
                       <td className="px-3 py-3 text-slate-600 dark:text-slate-300 max-w-xs truncate whitespace-normal">
                         {o.notes || '—'}
                       </td>
+                      {(permissions.canManageLabOrders || actualRole === 'titulaire') && (
+                        <td className="px-3 py-3 text-right">
+                          <div className="inline-flex items-center gap-1">
+                            {permissions.canManageLabOrders && o.status !== 'Validé posé' && (
+                              <button
+                                type="button"
+                                disabled={busyOrderId === o.id}
+                                onClick={() => setConfirmFitOrder(o)}
+                                title="Confirmer la pose de la prothèse"
+                                className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 px-2 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 disabled:opacity-60"
+                              >
+                                <Check className="h-3 w-3" />
+                                <span>Confirmer posé</span>
+                              </button>
+                            )}
+                            {permissions.canManageLabOrders && (
+                              <button
+                                type="button"
+                                disabled={busyOrderId === o.id}
+                                onClick={() => openEditLabOrder(o)}
+                                title="Modifier cette fiche prothétique"
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
+                              >
+                                <Pencil className="h-3 w-3" />
+                                <span>Modifier</span>
+                              </button>
+                            )}
+                            {actualRole === 'titulaire' && (
+                              <button
+                                type="button"
+                                disabled={busyOrderId === o.id}
+                                onClick={() => setDeleteOrderTarget(o)}
+                                title="Supprimer cette fiche prothétique"
+                                className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-900/60 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 disabled:opacity-60"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      )}
                     </tr>
                   );
                 })
@@ -541,6 +686,216 @@ export const LabOrdersView: React.FC = () => {
           </div>
         </div>
       )}
+
+      {editingOrder && (
+        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
+          <div className="my-auto w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Modifier la Fiche Prothétique ({editingOrder.orderNumber})
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Patient : {editingOrder.patientName}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingOrder(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4 text-slate-400" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveEditLabOrder} className="mt-4 space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Laboratoire</label>
+                  <input
+                    required
+                    disabled={actualRole !== 'titulaire'}
+                    value={editOrderForm.labName}
+                    onChange={(e) => setEditOrderForm({ ...editOrderForm, labName: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 disabled:opacity-60"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Type de prothèse</label>
+                  <select
+                    disabled={actualRole !== 'titulaire'}
+                    value={editOrderForm.prosthesisType}
+                    onChange={(e) =>
+                      setEditOrderForm({ ...editOrderForm, prosthesisType: e.target.value as LabOrder['prosthesisType'] })
+                    }
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 disabled:opacity-60"
+                  >
+                    {['Zircone', 'Céramo-métallique', 'E-max', 'Squeletté', 'Résine amovible', 'Gouttière', 'Sur implant'].map(
+                      (t) => (
+                        <option key={t} value={t}>
+                          {t}
+                        </option>
+                      )
+                    )}
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Teinte VITA</label>
+                  <input
+                    disabled={actualRole !== 'titulaire'}
+                    value={editOrderForm.shadeVita}
+                    onChange={(e) => setEditOrderForm({ ...editOrderForm, shadeVita: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono disabled:opacity-60"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Dents</label>
+                  <input
+                    disabled={actualRole !== 'titulaire'}
+                    value={editOrderForm.teeth}
+                    onChange={(e) => setEditOrderForm({ ...editOrderForm, teeth: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono disabled:opacity-60"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Coût labo (MAD)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editOrderForm.labCost}
+                    onChange={(e) => setEditOrderForm({ ...editOrderForm, labCost: Number(e.target.value) })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div className="min-w-0">
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Date de retour</label>
+                  <input
+                    type="date"
+                    value={editOrderForm.dueDate}
+                    onChange={(e) => setEditOrderForm({ ...editOrderForm, dueDate: e.target.value })}
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-2 font-mono"
+                  />
+                </div>
+                <div className="min-w-0">
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">RDV pose patient</label>
+                  <input
+                    type="date"
+                    value={editOrderForm.nextAppointmentDate}
+                    onChange={(e) => setEditOrderForm({ ...editOrderForm, nextAppointmentDate: e.target.value })}
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Réf. facture labo</label>
+                  <input
+                    value={editOrderForm.supplierInvoiceRef}
+                    onChange={(e) => setEditOrderForm({ ...editOrderForm, supplierInvoiceRef: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-2 font-mono"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Observation</label>
+                <textarea
+                  rows={2}
+                  value={editOrderForm.notes}
+                  onChange={(e) => setEditOrderForm({ ...editOrderForm, notes: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={savingEditOrder}
+                  onClick={() => setEditingOrder(null)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingEditOrder}
+                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                >
+                  {savingEditOrder ? 'Enregistrement...' : 'Enregistrer les modifications'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <ConfirmActionModal
+        open={Boolean(confirmFitOrder)}
+        tone="primary"
+        title="Confirmer la pose de la prothèse"
+        message={
+          confirmFitOrder
+            ? `Confirmer que le travail prothétique ${confirmFitOrder.orderNumber} (${confirmFitOrder.prosthesisType}) a été posé et validé en bouche pour ${confirmFitOrder.patientName} ?`
+            : ''
+        }
+        details={
+          confirmFitOrder
+            ? [
+                `Laboratoire : ${confirmFitOrder.labName}`,
+                `Dents : ${confirmFitOrder.teeth || '—'} · Teinte : ${confirmFitOrder.shadeVita || '—'}`,
+              ]
+            : undefined
+        }
+        confirmLabel="Confirmer posé"
+        busy={Boolean(confirmFitOrder && busyOrderId === confirmFitOrder.id)}
+        onCancel={() => setConfirmFitOrder(null)}
+        onConfirm={async () => {
+          if (!confirmFitOrder) return;
+          const target = confirmFitOrder;
+          setConfirmFitOrder(null);
+          await updateOrderStatus(target, 'Validé posé');
+        }}
+      />
+
+      <ConfirmActionModal
+        open={Boolean(confirmSupplierPaidOrder)}
+        tone={confirmSupplierPaidOrder?.supplierPaid ? 'warning' : 'primary'}
+        title={
+          confirmSupplierPaidOrder?.supplierPaid
+            ? 'Marquer la facture laboratoire non réglée ?'
+            : 'Confirmer le paiement du laboratoire'
+        }
+        message={
+          confirmSupplierPaidOrder
+            ? confirmSupplierPaidOrder.supplierPaid
+              ? `Voulez-vous repasser la fiche ${confirmSupplierPaidOrder.orderNumber} (${confirmSupplierPaidOrder.labName}) en « Non réglée » ?`
+              : `Confirmer le règlement fournisseur de ${formatMAD(confirmSupplierPaidOrder.labCost)} au laboratoire ${confirmSupplierPaidOrder.labName} ?`
+            : ''
+        }
+        confirmLabel={confirmSupplierPaidOrder?.supplierPaid ? 'Marquer non réglé' : 'Confirmer le paiement'}
+        busy={Boolean(confirmSupplierPaidOrder && busyOrderId === confirmSupplierPaidOrder.id)}
+        onCancel={() => setConfirmSupplierPaidOrder(null)}
+        onConfirm={async () => {
+          if (!confirmSupplierPaidOrder) return;
+          const target = confirmSupplierPaidOrder;
+          setConfirmSupplierPaidOrder(null);
+          await executeToggleSupplierPaid(target);
+        }}
+      />
+
+      <ConfirmActionModal
+        open={Boolean(deleteOrderTarget)}
+        tone="danger"
+        title="Supprimer cette fiche prothétique"
+        message={
+          deleteOrderTarget
+            ? `Êtes-vous sûr de vouloir supprimer la fiche ${deleteOrderTarget.orderNumber} (${deleteOrderTarget.prosthesisType} · ${deleteOrderTarget.patientName}) ?`
+            : ''
+        }
+        confirmLabel="Supprimer définitivement"
+        busy={deletingOrder}
+        onCancel={() => setDeleteOrderTarget(null)}
+        onConfirm={handleConfirmDeleteLabOrder}
+      />
     </div>
   );
 };
@@ -552,6 +907,7 @@ export const DocumentsView: React.FC = () => {
   const {
     user,
     activeRole,
+    actualRole,
     staffProfile,
     patients,
     selectedPatientId: contextSelectedPatientId,
@@ -559,6 +915,9 @@ export const DocumentsView: React.FC = () => {
     invoices,
     permissions,
     saveRecord,
+    removeRecord,
+    ensureCsvPatientSynced,
+    logActivity,
     setPrintableDoc,
     openPatientFile,
     showToast,
@@ -582,6 +941,20 @@ export const DocumentsView: React.FC = () => {
   const [historySearch, setHistorySearch] = useState('');
   const [savingDoc, setSavingDoc] = useState(false);
   const [docPage, setDocPage] = useState(1);
+  const [showScannerModal, setShowScannerModal] = useState(false);
+  const [editingDoc, setEditingDoc] = useState<MedicalDocument | null>(null);
+  const [editDocForm, setEditDocForm] = useState<{
+    title: string;
+    bodyText: string;
+    prescriptions: PrescriptionLine[];
+  }>({
+    title: '',
+    bodyText: '',
+    prescriptions: [],
+  });
+  const [savingDocEdit, setSavingDocEdit] = useState(false);
+  const [deleteDocTarget, setDeleteDocTarget] = useState<MedicalDocument | null>(null);
+  const [deletingDoc, setDeletingDoc] = useState(false);
   const DOC_PAGE_SIZE = 30;
 
   useEffect(() => {
@@ -759,25 +1132,37 @@ export const DocumentsView: React.FC = () => {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
       <div className="lg:col-span-5 min-w-0 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
           <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
             Éditeur d'Ordonnances, Certificats, Feuilles & Notes
           </h2>
-          <button
-            type="button"
-            disabled={savingDoc}
-            onClick={() => void handleSaveAndPrint()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-60"
-          >
-            <Printer className="h-3.5 w-3.5" />
-            <span>
-              {savingDoc
-                ? 'Génération...'
-                : permissions.canCreateMedicalDocs
-                ? 'Enregistrer & Imprimer A4'
-                : 'Imprimer A4'}
-            </span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {permissions.canUploadImaging && activePatient && (
+              <button
+                type="button"
+                onClick={() => setShowScannerModal(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-medium text-white hover:bg-emerald-700"
+              >
+                <ScanLine className="h-3.5 w-3.5" />
+                <span>Scanner document (Caméra)</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={savingDoc}
+              onClick={() => void handleSaveAndPrint()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+            >
+              <Printer className="h-3.5 w-3.5" />
+              <span>
+                {savingDoc
+                  ? 'Génération...'
+                  : permissions.canCreateMedicalDocs
+                  ? 'Enregistrer & Imprimer A4'
+                  : 'Imprimer A4'}
+              </span>
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
@@ -1065,63 +1450,93 @@ export const DocumentsView: React.FC = () => {
                     </p>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const pat = patients.find((p) => p.id === d.patientId);
-                      const patInv = invoices
-                        .filter((i) => i.patientId === d.patientId && i.status !== 'Annulée')
-                        .sort((a, b) => (b.issueDate || '').localeCompare(a.issueDate || ''))[0];
-                      setPrintableDoc({
-                        kind:
-                          d.docType === 'Ordonnance'
-                            ? 'prescription'
-                            : d.docType === 'Feuille de soins'
-                            ? 'care-sheet'
-                            : d.docType === "Note d'honoraires"
-                            ? 'fee-note'
-                            : 'certificate',
-                        title: d.title,
-                        subtitle:
-                          d.docType === 'Certificat médical' && (d.certificateType || typeof d.durationDays === 'number')
-                            ? `Type : ${d.certificateType || '—'}${typeof d.durationDays === 'number' ? ` · Durée : ${d.durationDays} jour(s)` : ''}`
-                            : d.docType === 'Feuille de soins' && d.careSheetFund
-                            ? `${d.careSheetFund}${d.careSheetExecutionType ? ` · ${d.careSheetExecutionType}` : ''}`
-                            : undefined,
-                        reference: d.patientFileNumber ? `P.${d.patientFileNumber}` : pat?.fileNumber,
-                        date: d.date,
-                        patientName: d.patientName,
-                        patientCin: pat?.cin,
-                        patientPhone: pat?.phone,
-                        patientInsurance: pat ? `${pat.insuranceType} (${pat.coverageRate}%)` : undefined,
-                        patientInsuranceNumber: pat?.insuranceNumber,
-                        practitionerName: d.practitionerName || 'Praticien',
-                        prescriptions: d.prescriptions,
-                        bodyText: d.actsText || d.bodyText || d.medicationsText,
-                        items:
-                          d.docType === 'Feuille de soins' && !d.actsText && patInv
-                            ? patInv.items.map((it) => ({
-                                label: it.actName,
-                                tooth: it.tooth,
-                                qty: it.quantity,
-                                unitPrice: it.unitPrice,
-                                total: it.total,
-                              }))
-                            : undefined,
-                        totalAmount:
-                          typeof d.amount === 'number'
-                            ? d.amount
-                            : d.docType === 'Feuille de soins' && patInv
-                            ? patInv.totalAmount
-                            : undefined,
-                        paidAmount: d.docType === "Note d'honoraires" && typeof d.amount === 'number' ? d.amount : undefined,
-                        paymentMethod: d.paymentMethod,
-                      });
-                    }}
-                    className="shrink-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
-                  >
-                    Réimprimer
-                  </button>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const pat = patients.find((p) => p.id === d.patientId);
+                        const patInv = invoices
+                          .filter((i) => i.patientId === d.patientId && i.status !== 'Annulée')
+                          .sort((a, b) => (b.issueDate || '').localeCompare(a.issueDate || ''))[0];
+                        setPrintableDoc({
+                          kind:
+                            d.docType === 'Ordonnance'
+                              ? 'prescription'
+                              : d.docType === 'Feuille de soins'
+                              ? 'care-sheet'
+                              : d.docType === "Note d'honoraires"
+                              ? 'fee-note'
+                              : 'certificate',
+                          title: d.title,
+                          subtitle:
+                            d.docType === 'Certificat médical' && (d.certificateType || typeof d.durationDays === 'number')
+                              ? `Type : ${d.certificateType || '—'}${typeof d.durationDays === 'number' ? ` · Durée : ${d.durationDays} jour(s)` : ''}`
+                              : d.docType === 'Feuille de soins' && d.careSheetFund
+                              ? `${d.careSheetFund}${d.careSheetExecutionType ? ` · ${d.careSheetExecutionType}` : ''}`
+                              : undefined,
+                          reference: d.patientFileNumber ? `P.${d.patientFileNumber}` : pat?.fileNumber,
+                          date: d.date,
+                          patientName: d.patientName,
+                          patientCin: pat?.cin,
+                          patientPhone: pat?.phone,
+                          patientInsurance: pat ? `${pat.insuranceType} (${pat.coverageRate}%)` : undefined,
+                          patientInsuranceNumber: pat?.insuranceNumber,
+                          practitionerName: d.practitionerName || 'Praticien',
+                          prescriptions: d.prescriptions,
+                          bodyText: d.actsText || d.bodyText || d.medicationsText,
+                          items:
+                            d.docType === 'Feuille de soins' && !d.actsText && patInv
+                              ? patInv.items.map((it) => ({
+                                  label: it.actName,
+                                  tooth: it.tooth,
+                                  qty: it.quantity,
+                                  unitPrice: it.unitPrice,
+                                  total: it.total,
+                                }))
+                              : undefined,
+                          totalAmount:
+                            typeof d.amount === 'number'
+                              ? d.amount
+                              : d.docType === 'Feuille de soins' && patInv
+                              ? patInv.totalAmount
+                              : undefined,
+                          paidAmount: d.docType === "Note d'honoraires" && typeof d.amount === 'number' ? d.amount : undefined,
+                          paymentMethod: d.paymentMethod,
+                        });
+                      }}
+                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+                    >
+                      Réimprimer
+                    </button>
+                    {actualRole === 'titulaire' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditDocForm({
+                              title: d.title || '',
+                              bodyText: d.actsText || d.bodyText || d.medicationsText || '',
+                              prescriptions: Array.isArray(d.prescriptions) ? d.prescriptions.map((p) => ({ ...p })) : [],
+                            });
+                            setEditingDoc(d);
+                          }}
+                          title="Modifier ce document"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+                        >
+                          <Pencil className="h-3 w-3" />
+                          <span>Modifier</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeleteDocTarget(d)}
+                          title="Supprimer ce document"
+                          className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-900/60 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
 
                 {/* Type-specific structured CSV metadata */}
@@ -1227,6 +1642,213 @@ export const DocumentsView: React.FC = () => {
           </div>
         )}
       </div>
+
+      {showScannerModal && activePatient && user && (
+        <QuickImagingCaptureModal
+          patient={activePatient}
+          userUid={user.uid}
+          initialMode="document"
+          initialCategory="Ordonnance"
+          onEnsurePatientExists={ensureCsvPatientSynced}
+          onClose={() => setShowScannerModal(false)}
+          onCaptured={(img) => {
+            showToast(`Document "${img.title}" intégré dans le dossier de ${activePatient.firstName} ${activePatient.lastName}.`, 'success');
+          }}
+          onOpenImagingTab={() => openPatientFile(activePatient.id)}
+          onLogActivity={(detail) => {
+            void logActivity({
+              category: 'clinique',
+              title: `Document scanné : ${activePatient.firstName} ${activePatient.lastName}`,
+              detail,
+              section: 'documents',
+              patientId: activePatient.id,
+            });
+          }}
+          onToast={showToast}
+        />
+      )}
+
+      {editingDoc && (
+        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
+          <div className="my-auto w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Modifier le document ({editingDoc.docType})
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Patient : {editingDoc.patientName} · {formatDateFR(editingDoc.date)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingDoc(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4 text-slate-400" />
+              </button>
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!editingDoc || actualRole !== 'titulaire' || savingDocEdit) return;
+                const cleanTitle = editDocForm.title.trim().slice(0, 160);
+                if (!cleanTitle) {
+                  showToast('Veuillez saisir un titre pour le document.', 'error');
+                  return;
+                }
+                setSavingDocEdit(true);
+                try {
+                  await saveRecord(
+                    'medicalDocuments',
+                    editingDoc.id,
+                    {
+                      title: cleanTitle,
+                      bodyText: editDocForm.bodyText.trim().slice(0, 3000),
+                      ...(editingDoc.docType === 'Ordonnance'
+                        ? { prescriptions: editDocForm.prescriptions.slice(0, 20) }
+                        : {}),
+                    },
+                    false
+                  );
+                  setEditingDoc(null);
+                  showToast('Document médical mis à jour.', 'success');
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : 'Erreur lors de la modification du document.', 'error');
+                } finally {
+                  setSavingDocEdit(false);
+                }
+              }}
+              className="mt-4 space-y-3 text-xs"
+            >
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Titre du document</label>
+                <input
+                  required
+                  value={editDocForm.title}
+                  onChange={(e) => setEditDocForm({ ...editDocForm, title: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                />
+              </div>
+
+              {editingDoc.docType === 'Ordonnance' && editDocForm.prescriptions.length > 0 && (
+                <div className="space-y-2">
+                  <label className="block font-medium text-slate-700 dark:text-slate-300">Lignes de prescription</label>
+                  {editDocForm.prescriptions.map((line, idx) => (
+                    <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/40 p-2">
+                      <input
+                        value={line.molecule}
+                        onChange={(e) => {
+                          const next = [...editDocForm.prescriptions];
+                          next[idx] = { ...next[idx], molecule: e.target.value };
+                          setEditDocForm({ ...editDocForm, prescriptions: next });
+                        }}
+                        className="sm:col-span-4 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1"
+                      />
+                      <input
+                        value={line.dosage}
+                        onChange={(e) => {
+                          const next = [...editDocForm.prescriptions];
+                          next[idx] = { ...next[idx], dosage: e.target.value };
+                          setEditDocForm({ ...editDocForm, prescriptions: next });
+                        }}
+                        className="sm:col-span-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1"
+                      />
+                      <input
+                        value={line.frequency}
+                        onChange={(e) => {
+                          const next = [...editDocForm.prescriptions];
+                          next[idx] = { ...next[idx], frequency: e.target.value };
+                          setEditDocForm({ ...editDocForm, prescriptions: next });
+                        }}
+                        className="sm:col-span-3 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1"
+                      />
+                      <input
+                        value={line.duration}
+                        onChange={(e) => {
+                          const next = [...editDocForm.prescriptions];
+                          next[idx] = { ...next[idx], duration: e.target.value };
+                          setEditDocForm({ ...editDocForm, prescriptions: next });
+                        }}
+                        className="sm:col-span-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditDocForm({
+                            ...editDocForm,
+                            prescriptions: editDocForm.prescriptions.filter((_, i) => i !== idx),
+                          })
+                        }
+                        className="sm:col-span-1 flex justify-center items-center text-red-500 hover:text-red-700"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Contenu / Observations
+                </label>
+                <textarea
+                  rows={5}
+                  value={editDocForm.bodyText}
+                  onChange={(e) => setEditDocForm({ ...editDocForm, bodyText: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={savingDocEdit}
+                  onClick={() => setEditingDoc(null)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingDocEdit}
+                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                >
+                  {savingDocEdit ? 'Enregistrement...' : 'Enregistrer'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <ConfirmActionModal
+        open={Boolean(deleteDocTarget)}
+        tone="danger"
+        title="Supprimer ce document médical"
+        message={
+          deleteDocTarget
+            ? `Voulez-vous supprimer « ${deleteDocTarget.title} » (${deleteDocTarget.docType}) pour ${deleteDocTarget.patientName} ?`
+            : ''
+        }
+        confirmLabel="Supprimer définitivement"
+        busy={deletingDoc}
+        onCancel={() => setDeleteDocTarget(null)}
+        onConfirm={async () => {
+          if (!deleteDocTarget || actualRole !== 'titulaire' || deletingDoc) return;
+          setDeletingDoc(true);
+          try {
+            await removeRecord('medicalDocuments', deleteDocTarget.id);
+            setDeleteDocTarget(null);
+            showToast('Document médical supprimé.', 'success');
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Impossible de supprimer ce document.', 'error');
+          } finally {
+            setDeletingDoc(false);
+          }
+        }}
+      />
     </div>
   );
 };
@@ -1235,8 +1857,19 @@ export const DocumentsView: React.FC = () => {
 // MODULE 8 : CAISSE JOURNALIÈRE & CHARGES ANALYTIQUES
 // ============================================================================
 export const CashExpensesView: React.FC = () => {
-  const { user, activeRole, staffProfile, payments, expenses, cashClosures, permissions, saveRecord, showToast } =
-    useClinic();
+  const {
+    user,
+    activeRole,
+    actualRole,
+    staffProfile,
+    payments,
+    expenses,
+    cashClosures,
+    permissions,
+    saveRecord,
+    removeRecord,
+    showToast,
+  } = useClinic();
   const [tab, setTab] = useState<'cash' | 'expenses'>('cash');
   const today = todayISO();
 
@@ -1277,9 +1910,34 @@ export const CashExpensesView: React.FC = () => {
   const [closureNotes, setClosureNotes] = useState(() => existingTodayClosure?.notes || '');
   const [notesEdited, setNotesEdited] = useState(false);
   const [savingClosure, setSavingClosure] = useState(false);
+  const [confirmClosureOpen, setConfirmClosureOpen] = useState(false);
+  const [editingClosure, setEditingClosure] = useState<CashClosure | null>(null);
+  const [editClosureForm, setEditClosureForm] = useState({
+    countedBalance: 0,
+    notes: '',
+    locked: true,
+  });
+  const [savingEditClosure, setSavingEditClosure] = useState(false);
+  const [deleteClosureTarget, setDeleteClosureTarget] = useState<CashClosure | null>(null);
+  const [deletingClosure, setDeletingClosure] = useState(false);
+
   const [savingExpense, setSavingExpense] = useState(false);
   const [expSearch, setExpSearch] = useState('');
   const [expPage, setExpPage] = useState(1);
+  const [editingExpense, setEditingExpense] = useState<Expense | null>(null);
+  const [editExpForm, setEditExpForm] = useState({
+    date: today,
+    category: 'Fournitures' as Expense['category'],
+    expenseType: 'Dépense variable' as Expense['expenseType'],
+    label: '',
+    supplier: '',
+    amount: 0,
+    paymentMethod: 'Espèces' as Expense['paymentMethod'],
+    receiptRef: '',
+  });
+  const [savingEditExpense, setSavingEditExpense] = useState(false);
+  const [deleteExpenseTarget, setDeleteExpenseTarget] = useState<Expense | null>(null);
+  const [deletingExpense, setDeletingExpense] = useState(false);
   const EXP_PAGE_SIZE = 50;
 
   useEffect(() => {
@@ -1341,13 +1999,18 @@ export const CashExpensesView: React.FC = () => {
     receiptRef: '',
   });
 
-  const handleCloseDay = async (e: React.FormEvent) => {
+  const handleCloseDay = (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || savingClosure) return;
     if (existingTodayClosure && !permissions.canManageExpensesAndClosures) {
       showToast('Clôture déjà verrouillée (modification réservée au Praticien Titulaire).', 'error');
       return;
     }
+    setConfirmClosureOpen(true);
+  };
+
+  const executeCloseDay = async () => {
+    if (!user || savingClosure) return;
     setSavingClosure(true);
     try {
       const safeCounted = Number(countedBalance) || 0;
@@ -1386,6 +2049,7 @@ export const CashExpensesView: React.FC = () => {
           true
         );
       }
+      setConfirmClosureOpen(false);
       showToast('Clôture journalière de caisse verrouillée.', 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erreur lors de la clôture de caisse.', 'error');
@@ -1572,6 +2236,7 @@ export const CashExpensesView: React.FC = () => {
                     <th className="px-4 py-2.5 font-medium text-right">Compté</th>
                     <th className="px-4 py-2.5 font-medium text-right">Écart</th>
                     <th className="px-4 py-2.5 font-medium">Statut</th>
+                    {actualRole === 'titulaire' && <th className="px-4 py-2.5 font-medium text-right">Actions</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1584,6 +2249,38 @@ export const CashExpensesView: React.FC = () => {
                       <td className="px-4 py-3 text-emerald-700 dark:text-emerald-400 font-medium whitespace-nowrap">
                         {c.locked ? 'Verrouillée' : 'Ouverte'} · {c.closedByName}
                       </td>
+                      {actualRole === 'titulaire' && (
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditClosureForm({
+                                  countedBalance: Number(c.countedBalance) || 0,
+                                  notes: c.notes || '',
+                                  locked: Boolean(c.locked),
+                                });
+                                setEditingClosure(c);
+                              }}
+                              title="Modifier / Déverrouiller la clôture"
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+                            >
+                              <Pencil className="h-3 w-3" />
+                              <span>Modifier</span>
+                            </button>
+                            {!c.locked && (
+                              <button
+                                type="button"
+                                onClick={() => setDeleteClosureTarget(c)}
+                                title="Supprimer cette clôture déverrouillée"
+                                className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-900/60 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>
@@ -1602,7 +2299,7 @@ export const CashExpensesView: React.FC = () => {
               required
               value={expForm.date}
               onChange={(e) => setExpForm({ ...expForm, date: e.target.value })}
-              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+              className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
             />
             <select
               value={expForm.expenseType}
@@ -1705,12 +2402,13 @@ export const CashExpensesView: React.FC = () => {
                     <th className="px-3 py-3 font-medium">Moyen de paiement</th>
                     <th className="px-3 py-3 font-medium">Date de règlement</th>
                     <th className="px-3 py-3 font-medium text-center">Declaré</th>
+                    {actualRole === 'titulaire' && <th className="px-3 py-3 font-medium text-right">Actions</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {paginatedExpenses.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="px-4 py-8 text-center text-slate-500 dark:text-slate-400">
+                      <td colSpan={actualRole === 'titulaire' ? 10 : 9} className="px-4 py-8 text-center text-slate-500 dark:text-slate-400">
                         Aucune charge correspondante.
                       </td>
                     </tr>
@@ -1757,6 +2455,41 @@ export const CashExpensesView: React.FC = () => {
                             {e.declared || '—'}
                           </span>
                         </td>
+                        {actualRole === 'titulaire' && (
+                          <td className="px-3 py-3 text-right">
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditExpForm({
+                                    date: e.date,
+                                    category: e.category || 'Fournitures',
+                                    expenseType: e.expenseType || 'Dépense variable',
+                                    label: e.label || e.description || '',
+                                    supplier: e.supplier || '',
+                                    amount: Number(e.amount) || 0,
+                                    paymentMethod: e.paymentMethod || 'Espèces',
+                                    receiptRef: e.receiptRef || '',
+                                  });
+                                  setEditingExpense(e);
+                                }}
+                                title="Modifier cette dépense"
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+                              >
+                                <Pencil className="h-3 w-3" />
+                                <span>Modifier</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeleteExpenseTarget(e)}
+                                title="Supprimer cette dépense"
+                                className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-900/60 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                          </td>
+                        )}
                       </tr>
                     ))
                   )}
@@ -1797,6 +2530,339 @@ export const CashExpensesView: React.FC = () => {
           </div>
         </div>
       )}
+
+      <ConfirmActionModal
+        open={confirmClosureOpen}
+        tone="primary"
+        title="Confirmer la clôture journalière de caisse"
+        message={`Confirmer et verrouiller la clôture de caisse pour le ${formatDateFR(today)} ?`}
+        details={[
+          `Solde théorique attendu : ${formatMAD(expectedBalance)}`,
+          `Solde compté en caisse : ${formatMAD(Number(countedBalance) || 0)}`,
+          `Écart constaté : ${formatMAD((Number(countedBalance) || 0) - expectedBalance)}`,
+        ]}
+        confirmLabel="Confirmer & Verrouiller"
+        busy={savingClosure}
+        onCancel={() => setConfirmClosureOpen(false)}
+        onConfirm={executeCloseDay}
+      />
+
+      {editingClosure && (
+        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
+          <div className="my-auto w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl">
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Modifier la Clôture ({formatDateFR(editingClosure.date)})
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingClosure(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4 text-slate-400" />
+              </button>
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!editingClosure || actualRole !== 'titulaire' || savingEditClosure) return;
+                setSavingEditClosure(true);
+                try {
+                  const safeCounted = Number(editClosureForm.countedBalance) || 0;
+                  const discrepancy = safeCounted - editingClosure.expectedBalance;
+                  await saveRecord(
+                    'cashClosures',
+                    editingClosure.id,
+                    {
+                      countedBalance: safeCounted,
+                      discrepancy,
+                      notes: editClosureForm.notes.trim().slice(0, 400),
+                      locked: editClosureForm.locked,
+                    },
+                    false
+                  );
+                  setEditingClosure(null);
+                  showToast('Clôture mise à jour.', 'success');
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : 'Erreur lors de la modification de la clôture.', 'error');
+                } finally {
+                  setSavingEditClosure(false);
+                }
+              }}
+              className="mt-4 space-y-3 text-xs"
+            >
+              <div className="rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 flex justify-between">
+                <span className="text-slate-600 dark:text-slate-300">Solde théorique attendu</span>
+                <strong className="font-mono text-slate-900 dark:text-slate-100">
+                  {formatMAD(editingClosure.expectedBalance)}
+                </strong>
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Solde compté (MAD)</label>
+                <input
+                  type="number"
+                  required
+                  value={editClosureForm.countedBalance}
+                  onChange={(e) => setEditClosureForm({ ...editClosureForm, countedBalance: Number(e.target.value) })}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Observation / Justification</label>
+                <textarea
+                  rows={2}
+                  value={editClosureForm.notes}
+                  onChange={(e) => setEditClosureForm({ ...editClosureForm, notes: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                />
+              </div>
+              <label className="flex items-center gap-2 text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={editClosureForm.locked}
+                  onChange={(e) => setEditClosureForm({ ...editClosureForm, locked: e.target.checked })}
+                  className="rounded border-slate-300 text-sky-600"
+                />
+                <span>Clôture verrouillée (décochez pour déverrouiller ou supprimer)</span>
+              </label>
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={savingEditClosure}
+                  onClick={() => setEditingClosure(null)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingEditClosure}
+                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                >
+                  {savingEditClosure ? 'Enregistrement...' : 'Enregistrer'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <ConfirmActionModal
+        open={Boolean(deleteClosureTarget)}
+        tone="danger"
+        title="Supprimer cette clôture de caisse"
+        message={
+          deleteClosureTarget
+            ? `Voulez-vous supprimer la clôture du ${formatDateFR(deleteClosureTarget.date)} (compté : ${formatMAD(deleteClosureTarget.countedBalance)}) ?`
+            : ''
+        }
+        confirmLabel="Supprimer la clôture"
+        busy={deletingClosure}
+        onCancel={() => setDeleteClosureTarget(null)}
+        onConfirm={async () => {
+          if (!deleteClosureTarget || actualRole !== 'titulaire' || deletingClosure) return;
+          setDeletingClosure(true);
+          try {
+            await removeRecord('cashClosures', deleteClosureTarget.id);
+            setDeleteClosureTarget(null);
+            showToast('Clôture supprimée.', 'success');
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Impossible de supprimer cette clôture.', 'error');
+          } finally {
+            setDeletingClosure(false);
+          }
+        }}
+      />
+
+      {editingExpense && (
+        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
+          <div className="my-auto w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Modifier la Dépense / Charge
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingExpense(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4 text-slate-400" />
+              </button>
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!editingExpense || actualRole !== 'titulaire' || savingEditExpense) return;
+                const amt = Number(editExpForm.amount);
+                if (!editExpForm.label.trim() || !Number.isFinite(amt) || amt <= 0) {
+                  showToast('Veuillez saisir un libellé et un montant valide.', 'error');
+                  return;
+                }
+                setSavingEditExpense(true);
+                try {
+                  await saveRecord(
+                    'expenses',
+                    editingExpense.id,
+                    {
+                      date: editExpForm.date,
+                      category: editExpForm.category,
+                      expenseType: editExpForm.expenseType,
+                      label: editExpForm.label.trim().slice(0, 180),
+                      supplier: editExpForm.supplier.trim().slice(0, 120),
+                      amount: amt,
+                      paymentMethod: editExpForm.paymentMethod,
+                      receiptRef: editExpForm.receiptRef.trim().slice(0, 80),
+                    },
+                    false
+                  );
+                  setEditingExpense(null);
+                  showToast('Dépense mise à jour.', 'success');
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : 'Erreur lors de la modification de la dépense.', 'error');
+                } finally {
+                  setSavingEditExpense(false);
+                }
+              }}
+              className="mt-4 space-y-3 text-xs"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div className="min-w-0">
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Date</label>
+                  <input
+                    type="date"
+                    required
+                    value={editExpForm.date}
+                    onChange={(e) => setEditExpForm({ ...editExpForm, date: e.target.value })}
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Type</label>
+                  <select
+                    value={editExpForm.expenseType}
+                    onChange={(e) => setEditExpForm({ ...editExpForm, expenseType: e.target.value as Expense['expenseType'] })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2"
+                  >
+                    <option value="Charge fixe">Charge fixe</option>
+                    <option value="Dépense variable">Dépense variable</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Catégorie</label>
+                  <select
+                    value={editExpForm.category}
+                    onChange={(e) => setEditExpForm({ ...editExpForm, category: e.target.value as Expense['category'] })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2"
+                  >
+                    {['Loyer', 'Salaires', 'Maintenance', 'Leasing', 'Fournitures', 'Laboratoire', 'Réparations', 'Électricité/Eau', 'Autre'].map(
+                      (c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      )
+                    )}
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Libellé</label>
+                <input
+                  required
+                  value={editExpForm.label}
+                  onChange={(e) => setEditExpForm({ ...editExpForm, label: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Montant (MAD)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    required
+                    value={editExpForm.amount}
+                    onChange={(e) => setEditExpForm({ ...editExpForm, amount: Number(e.target.value) })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Mode de règlement</label>
+                  <select
+                    value={editExpForm.paymentMethod}
+                    onChange={(e) => setEditExpForm({ ...editExpForm, paymentMethod: e.target.value as Expense['paymentMethod'] })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2"
+                  >
+                    <option value="Espèces">Espèces</option>
+                    <option value="Virement">Virement</option>
+                    <option value="Carte bancaire">Carte bancaire</option>
+                    <option value="Chèque">Chèque</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Fournisseur</label>
+                  <input
+                    value={editExpForm.supplier}
+                    onChange={(e) => setEditExpForm({ ...editExpForm, supplier: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Réf. justificatif</label>
+                <input
+                  value={editExpForm.receiptRef}
+                  onChange={(e) => setEditExpForm({ ...editExpForm, receiptRef: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={savingEditExpense}
+                  onClick={() => setEditingExpense(null)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingEditExpense}
+                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                >
+                  {savingEditExpense ? 'Enregistrement...' : 'Enregistrer'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <ConfirmActionModal
+        open={Boolean(deleteExpenseTarget)}
+        tone="danger"
+        title="Supprimer cette dépense"
+        message={
+          deleteExpenseTarget
+            ? `Voulez-vous supprimer la charge « ${deleteExpenseTarget.description || deleteExpenseTarget.label} » (${formatMAD(deleteExpenseTarget.amount)}) du ${formatDateFR(deleteExpenseTarget.date)} ?`
+            : ''
+        }
+        confirmLabel="Supprimer définitivement"
+        busy={deletingExpense}
+        onCancel={() => setDeleteExpenseTarget(null)}
+        onConfirm={async () => {
+          if (!deleteExpenseTarget || actualRole !== 'titulaire' || deletingExpense) return;
+          setDeletingExpense(true);
+          try {
+            await removeRecord('expenses', deleteExpenseTarget.id);
+            setDeleteExpenseTarget(null);
+            showToast('Dépense supprimée.', 'success');
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Impossible de supprimer cette dépense.', 'error');
+          } finally {
+            setDeletingExpense(false);
+          }
+        }}
+      />
     </div>
   );
 };
@@ -1805,10 +2871,22 @@ export const CashExpensesView: React.FC = () => {
 // MODULE 9 : GESTION SIMPLIFIÉE DU STOCK & CONSOMMABLES
 // ============================================================================
 export const InventoryView: React.FC = () => {
-  const { user, activeRole, inventory, stockMovements, saveRecord, showToast } = useClinic();
+  const { user, activeRole, actualRole, inventory, stockMovements, saveRecord, removeRecord, showToast } = useClinic();
   const [showModal, setShowModal] = useState(false);
+  const [editingItem, setEditingItem] = useState<InventoryItem | null>(null);
   const [savingItem, setSavingItem] = useState(false);
   const [busyItemId, setBusyItemId] = useState<string | null>(null);
+  const [deleteItemTarget, setDeleteItemTarget] = useState<InventoryItem | null>(null);
+  const [deletingItem, setDeletingItem] = useState(false);
+  const [movementTarget, setMovementTarget] = useState<InventoryItem | null>(null);
+  const [movementForm, setMovementForm] = useState({
+    type: 'Entrée' as 'Entrée' | 'Sortie',
+    quantity: 1,
+    reason: 'Réception fournisseur',
+  });
+  const [savingMovement, setSavingMovement] = useState(false);
+  const [deleteMovementTarget, setDeleteMovementTarget] = useState<StockMovement | null>(null);
+  const [deletingMovement, setDeletingMovement] = useState(false);
   const [form, setForm] = useState({
     sku: '',
     name: '',
@@ -1818,9 +2896,42 @@ export const InventoryView: React.FC = () => {
     minThreshold: 5,
     unitCost: 100,
     supplier: '',
+    expiryDate: '',
   });
 
-  const handleAddItem = async (e: React.FormEvent) => {
+  const openCreateItemModal = () => {
+    setEditingItem(null);
+    setForm({
+      sku: '',
+      name: '',
+      category: 'Consommables',
+      unit: 'Boîtes',
+      quantity: 10,
+      minThreshold: 5,
+      unitCost: 100,
+      supplier: '',
+      expiryDate: '',
+    });
+    setShowModal(true);
+  };
+
+  const openEditItemModal = (item: InventoryItem) => {
+    setEditingItem(item);
+    setForm({
+      sku: item.sku,
+      name: item.name,
+      category: item.category,
+      unit: item.unit,
+      quantity: item.quantity,
+      minThreshold: item.minThreshold,
+      unitCost: item.unitCost,
+      supplier: item.supplier || '',
+      expiryDate: item.expiryDate || '',
+    });
+    setShowModal(true);
+  };
+
+  const handleSaveItem = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingItem) return;
     const safeSku = form.sku.trim().toUpperCase().slice(0, 40);
@@ -1834,7 +2945,7 @@ export const InventoryView: React.FC = () => {
     try {
       await saveRecord(
         'inventory',
-        generateSafeId('inv'),
+        editingItem ? editingItem.id : generateSafeId('inv'),
         {
           sku: safeSku,
           name: safeName,
@@ -1844,38 +2955,35 @@ export const InventoryView: React.FC = () => {
           minThreshold: Math.max(0, Number(form.minThreshold) || 0),
           unitCost: Math.max(0, Number(form.unitCost) || 0),
           supplier: form.supplier.trim().slice(0, 120),
-          expiryDate: '',
+          expiryDate: form.expiryDate.trim().slice(0, 20),
         },
-        true
+        !editingItem
       );
-      setForm({
-        sku: '',
-        name: '',
-        category: 'Consommables',
-        unit: 'Boîtes',
-        quantity: 10,
-        minThreshold: 5,
-        unitCost: 100,
-        supplier: '',
-      });
       setShowModal(false);
-      showToast('Article ajouté au stock.', 'success');
+      setEditingItem(null);
+      showToast(editingItem ? 'Article mis à jour.' : 'Article ajouté au stock.', 'success');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "Erreur lors de l'ajout au stock.", 'error');
+      showToast(err instanceof Error ? err.message : "Erreur lors de l'enregistrement de l'article.", 'error');
     } finally {
       setSavingItem(false);
     }
   };
 
-  const adjustStock = async (item: InventoryItem, type: 'Entrée' | 'Sortie', delta: number) => {
+  const adjustStock = async (
+    item: InventoryItem,
+    type: 'Entrée' | 'Sortie',
+    delta: number,
+    customReason?: string
+  ) => {
     if (!user || busyItemId === item.id) return;
+    const safeDelta = Math.max(1, Math.round(delta));
     if (type === 'Sortie' && item.quantity <= 0) {
       showToast(`Stock déjà épuisé pour ${item.name}.`, 'info');
       return;
     }
     setBusyItemId(item.id);
     try {
-      const nextQty = Math.max(0, item.quantity + (type === 'Entrée' ? delta : -delta));
+      const nextQty = Math.max(0, item.quantity + (type === 'Entrée' ? safeDelta : -safeDelta));
       await saveRecord('inventory', item.id, { quantity: nextQty }, false);
       await saveRecord(
         'stockMovements',
@@ -1884,14 +2992,14 @@ export const InventoryView: React.FC = () => {
           itemId: item.id,
           itemName: item.name.slice(0, 150),
           type,
-          quantity: Math.max(1, delta),
-          reason: type === 'Entrée' ? 'Réception fournisseur' : 'Consommation fauteuil',
+          quantity: safeDelta,
+          reason: (customReason || (type === 'Entrée' ? 'Réception fournisseur' : 'Consommation fauteuil')).trim().slice(0, 200),
           date: todayISO(),
           createdBy: user.uid,
         },
         true
       );
-      showToast(`Stock mis à jour (${type} ${delta} ${item.unit}).`, 'info');
+      showToast(`Stock mis à jour (${type} ${safeDelta} ${item.unit}).`, 'info');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erreur lors du mouvement de stock.', 'error');
     } finally {
@@ -1914,7 +3022,7 @@ export const InventoryView: React.FC = () => {
         </div>
         <button
           type="button"
-          onClick={() => setShowModal(true)}
+          onClick={openCreateItemModal}
           className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-700"
         >
           <Plus className="h-3.5 w-3.5" />
@@ -1924,7 +3032,7 @@ export const InventoryView: React.FC = () => {
 
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[680px] text-left text-xs">
+          <table className="w-full min-w-[760px] text-left text-xs">
           <thead>
             <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 text-slate-500 dark:text-slate-400">
               <th className="px-4 py-3 font-medium">Réf.</th>
@@ -1933,7 +3041,7 @@ export const InventoryView: React.FC = () => {
               <th className="px-4 py-3 font-medium text-right">Stock actuel</th>
               <th className="px-4 py-3 font-medium text-right">Seuil alerte</th>
               <th className="px-4 py-3 font-medium">État</th>
-              <th className="px-4 py-3 font-medium text-right">Mouvements</th>
+              <th className="px-4 py-3 font-medium text-right">Mouvements & Actions</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1942,7 +3050,14 @@ export const InventoryView: React.FC = () => {
               return (
                 <tr key={item.id} className={isLow ? 'bg-red-50/40 dark:bg-red-950/30' : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'}>
                   <td className="px-4 py-3 font-mono font-semibold text-slate-700 dark:text-slate-300">{item.sku}</td>
-                  <td className="px-4 py-3 font-semibold text-slate-900 dark:text-slate-100">{item.name}</td>
+                  <td className="px-4 py-3 font-semibold text-slate-900 dark:text-slate-100">
+                    {item.name}
+                    {item.supplier && (
+                      <span className="block text-[10px] font-normal text-slate-500 dark:text-slate-400">
+                        Fournisseur : {item.supplier}
+                      </span>
+                    )}
+                  </td>
                   <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{item.category}</td>
                   <td className="px-4 py-3 text-right font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
                     {item.quantity} {item.unit}
@@ -1959,23 +3074,57 @@ export const InventoryView: React.FC = () => {
                       <span className="text-emerald-700 dark:text-emerald-400">Nominal</span>
                     )}
                   </td>
-                  <td className="px-4 py-3 text-right space-x-1.5 whitespace-nowrap">
+                  <td className="px-4 py-3 text-right space-x-1 whitespace-nowrap">
                     <button
                       type="button"
                       disabled={busyItemId === item.id}
                       onClick={() => void adjustStock(item, 'Entrée', 1)}
-                      className="rounded border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/60 px-2.5 py-1 text-[11px] font-medium text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-40"
+                      className="rounded border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/60 px-2 py-1 text-[11px] font-medium text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-40"
                     >
-                      +1 Entrée
+                      +1
                     </button>
                     <button
                       type="button"
                       disabled={item.quantity <= 0 || busyItemId === item.id}
                       onClick={() => void adjustStock(item, 'Sortie', 1)}
-                      className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed"
+                      className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed"
                     >
-                      -1 Sortie
+                      -1
                     </button>
+                    <button
+                      type="button"
+                      disabled={busyItemId === item.id}
+                      onClick={() => {
+                        setMovementForm({
+                          type: 'Entrée',
+                          quantity: 5,
+                          reason: 'Réception commande fournisseur',
+                        });
+                        setMovementTarget(item);
+                      }}
+                      className="rounded border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/50 px-2 py-1 text-[11px] font-medium text-sky-700 dark:text-sky-300 hover:bg-sky-100 disabled:opacity-40"
+                    >
+                      Qté +/-
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openEditItemModal(item)}
+                      title="Modifier cet article"
+                      className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+                    >
+                      <Pencil className="h-3 w-3" />
+                      <span>Modifier</span>
+                    </button>
+                    {actualRole === 'titulaire' && (
+                      <button
+                        type="button"
+                        onClick={() => setDeleteItemTarget(item)}
+                        title="Supprimer cet article"
+                        className="inline-flex items-center gap-1 rounded border border-red-200 dark:border-red-900/60 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    )}
                   </td>
                 </tr>
               );
@@ -1989,15 +3138,27 @@ export const InventoryView: React.FC = () => {
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5">
           <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 mb-3">Derniers Mouvements d'Inventaire</h3>
           <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
-            {stockMovements.slice(0, 8).map((m) => (
-              <div key={m.id} className="py-2 flex justify-between text-slate-700 dark:text-slate-300">
+            {stockMovements.slice(0, 12).map((m) => (
+              <div key={m.id} className="py-2 flex items-center justify-between gap-2 text-slate-700 dark:text-slate-300">
                 <span>
                   <strong className={m.type === 'Entrée' ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'}>
                     {m.type}
                   </strong>{' '}
                   · {m.itemName} ({m.quantity}) — {m.reason}
                 </span>
-                <span className="font-mono text-slate-500 dark:text-slate-400 tabular-nums">{formatDateFR(m.date)}</span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="font-mono text-slate-500 dark:text-slate-400 tabular-nums">{formatDateFR(m.date)}</span>
+                  {actualRole === 'titulaire' && (
+                    <button
+                      type="button"
+                      onClick={() => setDeleteMovementTarget(m)}
+                      title="Supprimer cette ligne du journal"
+                      className="rounded border border-red-200 dark:border-red-900/60 p-1 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
           </div>
@@ -2008,12 +3169,21 @@ export const InventoryView: React.FC = () => {
         <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
           <div className="my-auto w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
-              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">Nouvel Article de Stock</h3>
-              <button type="button" onClick={() => setShowModal(false)} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                {editingItem ? `Modifier l'Article (${editingItem.sku})` : 'Nouvel Article de Stock'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowModal(false);
+                  setEditingItem(null);
+                }}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
                 <X className="h-4 w-4 text-slate-400" />
               </button>
             </div>
-            <form onSubmit={handleAddItem} className="mt-4 space-y-3 text-xs">
+            <form onSubmit={handleSaveItem} className="mt-4 space-y-3 text-xs">
               <div className="grid grid-cols-2 gap-3">
                 <input
                   required
@@ -2044,34 +3214,65 @@ export const InventoryView: React.FC = () => {
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 px-3 py-2"
               />
               <div className="grid grid-cols-3 gap-2">
-                <input
-                  type="number"
-                  min={0}
-                  placeholder="Qté"
-                  value={form.quantity}
-                  onChange={(e) => setForm({ ...form, quantity: Number(e.target.value) })}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
-                />
-                <input
-                  type="number"
-                  min={0}
-                  placeholder="Seuil min"
-                  value={form.minThreshold}
-                  onChange={(e) => setForm({ ...form, minThreshold: Number(e.target.value) })}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
-                />
-                <input
-                  placeholder="Unité (Boîtes)"
-                  value={form.unit}
-                  onChange={(e) => setForm({ ...form, unit: e.target.value })}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 px-3 py-2"
-                />
+                <div>
+                  <label className="block text-[11px] text-slate-500 mb-0.5">Qté actuelle</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={form.quantity}
+                    onChange={(e) => setForm({ ...form, quantity: Number(e.target.value) })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-500 mb-0.5">Seuil alerte</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={form.minThreshold}
+                    onChange={(e) => setForm({ ...form, minThreshold: Number(e.target.value) })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-500 mb-0.5">Unité</label>
+                  <input
+                    placeholder="Boîtes"
+                    value={form.unit}
+                    onChange={(e) => setForm({ ...form, unit: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 px-3 py-2"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] text-slate-500 mb-0.5">Coût unitaire (MAD)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={form.unitCost}
+                    onChange={(e) => setForm({ ...form, unitCost: Number(e.target.value) })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-500 mb-0.5">Fournisseur</label>
+                  <input
+                    placeholder="Optionnel"
+                    value={form.supplier}
+                    onChange={(e) => setForm({ ...form, supplier: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                  />
+                </div>
               </div>
               <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   disabled={savingItem}
-                  onClick={() => setShowModal(false)}
+                  onClick={() => {
+                    setShowModal(false);
+                    setEditingItem(null);
+                  }}
                   className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
                 >
                   Annuler
@@ -2088,6 +3289,146 @@ export const InventoryView: React.FC = () => {
           </div>
         </div>
       )}
+
+      {movementTarget && (
+        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
+          <div className="my-auto w-full max-w-sm rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-xl">
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Mouvement de Stock · {movementTarget.name}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setMovementTarget(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4 text-slate-400" />
+              </button>
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!movementTarget || savingMovement) return;
+                setSavingMovement(true);
+                try {
+                  await adjustStock(
+                    movementTarget,
+                    movementForm.type,
+                    movementForm.quantity,
+                    movementForm.reason
+                  );
+                  setMovementTarget(null);
+                } finally {
+                  setSavingMovement(false);
+                }
+              }}
+              className="mt-4 space-y-3 text-xs"
+            >
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  value={movementForm.type}
+                  onChange={(e) =>
+                    setMovementForm({
+                      ...movementForm,
+                      type: e.target.value as 'Entrée' | 'Sortie',
+                      reason: e.target.value === 'Entrée' ? 'Réception commande fournisseur' : 'Consommation fauteuil',
+                    })
+                  }
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2"
+                >
+                  <option value="Entrée">Entrée (+)</option>
+                  <option value="Sortie">Sortie (-)</option>
+                </select>
+                <input
+                  type="number"
+                  min={1}
+                  required
+                  value={movementForm.quantity}
+                  onChange={(e) => setMovementForm({ ...movementForm, quantity: Math.max(1, Number(e.target.value) || 1) })}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono"
+                />
+              </div>
+              <input
+                placeholder="Motif du mouvement"
+                value={movementForm.reason}
+                onChange={(e) => setMovementForm({ ...movementForm, reason: e.target.value })}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2"
+              />
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={savingMovement}
+                  onClick={() => setMovementTarget(null)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 font-medium text-slate-700 dark:text-slate-200"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingMovement}
+                  className="rounded-lg bg-sky-600 px-3.5 py-1.5 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                >
+                  {savingMovement ? 'Validation...' : 'Confirmer le mouvement'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <ConfirmActionModal
+        open={Boolean(deleteItemTarget)}
+        tone="danger"
+        title="Supprimer cet article du stock"
+        message={
+          deleteItemTarget
+            ? `Supprimer définitivement « ${deleteItemTarget.name} » (${deleteItemTarget.sku}) du catalogue d'inventaire ?`
+            : ''
+        }
+        confirmLabel="Supprimer définitivement"
+        busy={deletingItem}
+        onCancel={() => setDeleteItemTarget(null)}
+        onConfirm={async () => {
+          if (!deleteItemTarget || actualRole !== 'titulaire' || deletingItem) return;
+          setDeletingItem(true);
+          try {
+            await removeRecord('inventory', deleteItemTarget.id);
+            setDeleteItemTarget(null);
+            showToast('Article supprimé du stock.', 'success');
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Impossible de supprimer cet article.', 'error');
+          } finally {
+            setDeletingItem(false);
+          }
+        }}
+      />
+
+      <ConfirmActionModal
+        open={Boolean(deleteMovementTarget)}
+        tone="danger"
+        title="Supprimer cette ligne de mouvement"
+        message={
+          deleteMovementTarget
+            ? `Supprimer l'entrée du journal « ${deleteMovementTarget.type} · ${deleteMovementTarget.itemName} (${deleteMovementTarget.quantity}) » ?`
+            : ''
+        }
+        confirmLabel="Supprimer"
+        busy={deletingMovement}
+        onCancel={() => setDeleteMovementTarget(null)}
+        onConfirm={async () => {
+          if (!deleteMovementTarget || actualRole !== 'titulaire' || deletingMovement) return;
+          setDeletingMovement(true);
+          try {
+            await removeRecord('stockMovements', deleteMovementTarget.id);
+            setDeleteMovementTarget(null);
+            showToast('Mouvement supprimé du journal.', 'success');
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Impossible de supprimer ce mouvement.', 'error');
+          } finally {
+            setDeletingMovement(false);
+          }
+        }}
+      />
     </div>
   );
 };
@@ -2140,8 +3481,18 @@ export const StaffView: React.FC = () => {
   const [savingOwnPassword, setSavingOwnPassword] = useState(false);
   const [ownPasswordError, setOwnPasswordError] = useState<string | null>(null);
   const [justLinkedPassword, setJustLinkedPassword] = useState(false);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [busyStaffId, setBusyStaffId] = useState<string | null>(null);
+  const [pendingToggleActive, setPendingToggleActive] = useState<StaffMember | null>(null);
+  const [pendingRoleChange, setPendingRoleChange] = useState<{ member: StaffMember; nextRole: StaffRole } | null>(null);
+  const [deleteStaffTarget, setDeleteStaffTarget] = useState<StaffMember | null>(null);
+  const [editingMember, setEditingMember] = useState<StaffMember | null>(null);
+  const [editMemberForm, setEditMemberForm] = useState({
+    displayName: '',
+    specialty: '',
+    chairName: '',
+    role: 'collaborateur' as StaffRole,
+  });
+  const [savingEditMember, setSavingEditMember] = useState(false);
 
   const handleCreateAccount = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -2277,7 +3628,7 @@ export const StaffView: React.FC = () => {
     setBusyStaffId(memberId);
     try {
       await removeRecord('staff', memberId);
-      setConfirmDeleteId(null);
+      setDeleteStaffTarget(null);
       showToast(`Accès supprimé pour ${displayName}.`, 'info');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erreur lors de la suppression du membre.', 'error');
@@ -2580,14 +3931,12 @@ export const StaffView: React.FC = () => {
                           aria-label={`Rôle de ${s.displayName}`}
                           disabled={busyStaffId === s.id}
                           value={s.role}
-                          onChange={(e) =>
-                            void handleUpdateStaffRole(
-                              s.id,
-                              s.uid,
-                              e.target.value as StaffRole,
-                              s.displayName
-                            )
-                          }
+                          onChange={(e) => {
+                            const nextRole = e.target.value as StaffRole;
+                            if (nextRole !== s.role) {
+                              setPendingRoleChange({ member: s, nextRole });
+                            }
+                          }}
                           className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-sky-800 dark:text-sky-300 disabled:opacity-60"
                         >
                           <option value="titulaire">Praticien Titulaire</option>
@@ -2627,54 +3976,53 @@ export const StaffView: React.FC = () => {
                     </td>
                     {actualRole === 'titulaire' && (
                       <td className="px-4 py-3 text-right">
-                        {!isSelf ? (
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              disabled={busyStaffId === s.id}
-                              onClick={() => void handleToggleStaffActive(s.id, s.uid, s.active, s.displayName)}
-                              className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-60 ${
-                                s.active
-                                  ? 'border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 hover:bg-amber-100'
-                                  : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100'
-                              }`}
-                            >
-                              {s.active ? 'Suspendre' : 'Réactiver'}
-                            </button>
-                            {confirmDeleteId === s.id ? (
-                              <div className="inline-flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  disabled={busyStaffId === s.id}
-                                  onClick={() => void handleDeleteStaffMember(s.id, s.uid, s.displayName)}
-                                  className="rounded-lg bg-red-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-red-700 disabled:opacity-60"
-                                >
-                                  Confirmer
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={busyStaffId === s.id}
-                                  onClick={() => setConfirmDeleteId(null)}
-                                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] text-slate-600 dark:text-slate-300 disabled:opacity-60"
-                                >
-                                  Annuler
-                                </button>
-                              </div>
-                            ) : (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busyStaffId === s.id}
+                            onClick={() => {
+                              setEditMemberForm({
+                                displayName: s.displayName || '',
+                                specialty: s.specialty || '',
+                                chairName: s.chairName || chairOptions[0] || 'Fauteuil 1',
+                                role: s.role,
+                              });
+                              setEditingMember(s);
+                            }}
+                            title="Modifier ce membre"
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
+                          >
+                            <Pencil className="h-3 w-3" />
+                            <span>Modifier</span>
+                          </button>
+                          {!isSelf ? (
+                            <>
                               <button
                                 type="button"
                                 disabled={busyStaffId === s.id}
-                                onClick={() => setConfirmDeleteId(s.id)}
+                                onClick={() => setPendingToggleActive(s)}
+                                className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-60 ${
+                                  s.active
+                                    ? 'border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 hover:bg-amber-100'
+                                    : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100'
+                                }`}
+                              >
+                                {s.active ? 'Suspendre' : 'Réactiver'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyStaffId === s.id}
+                                onClick={() => setDeleteStaffTarget(s)}
                                 title="Supprimer l'accès"
                                 className="rounded-lg border border-red-200 dark:border-red-900/60 p-1 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 disabled:opacity-60"
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
                               </button>
-                            )}
-                          </div>
-                        ) : (
-                          <span className="text-[11px] text-slate-400">Titulaire principal</span>
-                        )}
+                            </>
+                          ) : (
+                            <span className="text-[11px] text-slate-400 ml-1">Titulaire principal</span>
+                          )}
+                        </div>
                       </td>
                     )}
                   </tr>
@@ -2684,6 +4032,185 @@ export const StaffView: React.FC = () => {
           </table>
         </div>
       </div>
+
+      {editingMember && (
+        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
+          <div className="my-auto w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl">
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Modifier le profil équipe
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingMember(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4 text-slate-400" />
+              </button>
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!editingMember || actualRole !== 'titulaire' || savingEditMember) return;
+                const cleanName = editMemberForm.displayName.trim().slice(0, 120);
+                if (!cleanName) {
+                  showToast('Veuillez saisir le nom complet.', 'error');
+                  return;
+                }
+                setSavingEditMember(true);
+                try {
+                  const isEditingSelf = editingMember.uid === user?.uid;
+                  await saveRecord(
+                    'staff',
+                    editingMember.id,
+                    {
+                      displayName: cleanName,
+                      specialty: editMemberForm.specialty.trim().slice(0, 100),
+                      chairName: editMemberForm.chairName.trim().slice(0, 60),
+                      ...(!isEditingSelf ? { role: editMemberForm.role } : {}),
+                    },
+                    false
+                  );
+                  setEditingMember(null);
+                  showToast('Profil membre mis à jour.', 'success');
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : 'Erreur lors de la modification du profil.', 'error');
+                } finally {
+                  setSavingEditMember(false);
+                }
+              }}
+              className="mt-4 space-y-3 text-xs"
+            >
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Nom complet</label>
+                <input
+                  required
+                  value={editMemberForm.displayName}
+                  onChange={(e) => setEditMemberForm({ ...editMemberForm, displayName: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Spécialité</label>
+                <input
+                  value={editMemberForm.specialty}
+                  onChange={(e) => setEditMemberForm({ ...editMemberForm, specialty: e.target.value })}
+                  placeholder="Ex : Orthodontie, Endodontie..."
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Fauteuil affecté</label>
+                  <select
+                    value={editMemberForm.chairName}
+                    onChange={(e) => setEditMemberForm({ ...editMemberForm, chairName: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2"
+                  >
+                    {Array.from(new Set([...chairOptions, ...(editMemberForm.chairName ? [editMemberForm.chairName] : [])])).map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {editingMember.uid !== user?.uid && (
+                  <div>
+                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Rôle RBAC</label>
+                    <select
+                      value={editMemberForm.role}
+                      onChange={(e) => setEditMemberForm({ ...editMemberForm, role: e.target.value as StaffRole })}
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2"
+                    >
+                      <option value="titulaire">Praticien Titulaire</option>
+                      <option value="collaborateur">Praticien Collaborateur</option>
+                      <option value="secretaire">Secrétaire / Accueil</option>
+                      <option value="assistant">Assistant(e) Dentaire</option>
+                    </select>
+                  </div>
+                )}
+              </div>
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={savingEditMember}
+                  onClick={() => setEditingMember(null)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingEditMember}
+                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                >
+                  {savingEditMember ? 'Enregistrement...' : 'Enregistrer'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <ConfirmActionModal
+        open={Boolean(pendingRoleChange)}
+        tone="warning"
+        title="Confirmer le changement de rôle"
+        message={
+          pendingRoleChange
+            ? `Modifier le rôle de ${pendingRoleChange.member.displayName} de « ${ROLE_LABELS[pendingRoleChange.member.role]} » vers « ${ROLE_LABELS[pendingRoleChange.nextRole]} » ?`
+            : ''
+        }
+        confirmLabel="Confirmer le rôle"
+        busy={Boolean(pendingRoleChange && busyStaffId === pendingRoleChange.member.id)}
+        onCancel={() => setPendingRoleChange(null)}
+        onConfirm={async () => {
+          if (!pendingRoleChange) return;
+          const { member, nextRole } = pendingRoleChange;
+          setPendingRoleChange(null);
+          await handleUpdateStaffRole(member.id, member.uid, nextRole, member.displayName);
+        }}
+      />
+
+      <ConfirmActionModal
+        open={Boolean(pendingToggleActive)}
+        tone={pendingToggleActive?.active ? 'warning' : 'primary'}
+        title={pendingToggleActive?.active ? "Suspendre l'accès utilisateur" : "Réactiver l'accès utilisateur"}
+        message={
+          pendingToggleActive
+            ? pendingToggleActive.active
+              ? `Confirmer la suspension immédiate du compte de ${pendingToggleActive.displayName} ?`
+              : `Confirmer la réactivation du compte de ${pendingToggleActive.displayName} ?`
+            : ''
+        }
+        confirmLabel={pendingToggleActive?.active ? 'Confirmer la suspension' : 'Confirmer la réactivation'}
+        busy={Boolean(pendingToggleActive && busyStaffId === pendingToggleActive.id)}
+        onCancel={() => setPendingToggleActive(null)}
+        onConfirm={async () => {
+          if (!pendingToggleActive) return;
+          const target = pendingToggleActive;
+          setPendingToggleActive(null);
+          await handleToggleStaffActive(target.id, target.uid, target.active, target.displayName);
+        }}
+      />
+
+      <ConfirmActionModal
+        open={Boolean(deleteStaffTarget)}
+        tone="danger"
+        title="Supprimer l'accès utilisateur"
+        message={
+          deleteStaffTarget
+            ? `Êtes-vous sûr de vouloir supprimer définitivement le profil de ${deleteStaffTarget.displayName} (${formatStaffDisplayLogin(deleteStaffTarget)}) ?`
+            : ''
+        }
+        confirmLabel="Supprimer définitivement"
+        busy={Boolean(deleteStaffTarget && busyStaffId === deleteStaffTarget.id)}
+        onCancel={() => setDeleteStaffTarget(null)}
+        onConfirm={async () => {
+          if (!deleteStaffTarget) return;
+          await handleDeleteStaffMember(deleteStaffTarget.id, deleteStaffTarget.uid, deleteStaffTarget.displayName);
+        }}
+      />
     </div>
   );
 };

@@ -160,8 +160,11 @@ export const PatientTimeline: React.FC<PatientTimelineProps> = ({
       });
     });
 
-    // 2. Imported / Structured Clinical Acts
+    const noteIds = new Set(clinicalNotes.map((n) => n.id));
+
+    // 2. Imported / Structured Clinical Acts (excluding promoted overrides)
     clinicalActs.forEach((act) => {
+      if (noteIds.has(act.id)) return;
       const displayDate = act.realizationDate || act.date;
       entries.push({
         id: `cact-${act.id}`,

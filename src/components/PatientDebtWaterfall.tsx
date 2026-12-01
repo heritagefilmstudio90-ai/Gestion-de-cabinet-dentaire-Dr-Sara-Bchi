@@ -131,13 +131,20 @@ export const PatientDebtWaterfall: React.FC<PatientDebtWaterfallProps> = ({
     const paymentsNet = activePayments
       .filter((p) => p.payerType === 'Patient')
       .reduce((s, p) => s + Number(p.amount || 0), 0);
+    const postSnapshotPatientPayments = activePayments
+      .filter((p) => !p.id.startsWith('csv_pay_') && p.payerType === 'Patient')
+      .reduce((s, p) => s + Number(p.amount || 0), 0);
+    const adjustedCsvRemaining =
+      patient.isCsvArchive && patient.remainingDue !== undefined
+        ? Math.max(0, Number(patient.remainingDue) - postSnapshotPatientPayments)
+        : 0;
 
     if (activeInvoices.length === 0 && (patientActs.length > 0 || activePayments.length > 0 || patient.isCsvArchive)) {
       const totalBilled = Number(patient.totalBilled ?? actsTotal) || actsTotal;
       const totalPatientPaid = paymentsNet || patientActs.reduce((s, a) => s + Number(a.receivedAmount || 0), 0);
       const patientBalanceDue =
         patient.remainingDue !== undefined
-          ? Number(patient.remainingDue)
+          ? adjustedCsvRemaining
           : Math.max(0, totalBilled - totalPatientPaid);
       return {
         totalBilled,
@@ -175,9 +182,10 @@ export const PatientDebtWaterfall: React.FC<PatientDebtWaterfallProps> = ({
       (s, inv) => s + Math.max(0, Number(inv.patientShare || 0) - Number(inv.paidAmount || 0)),
       0
     );
-    const patientBalanceDue = patient.isCsvArchive && patient.remainingDue !== undefined
-      ? Math.max(invoiceDue, Number(patient.remainingDue))
-      : invoiceDue;
+    const patientBalanceDue =
+      patient.isCsvArchive && patient.remainingDue !== undefined
+        ? Math.max(invoiceDue, adjustedCsvRemaining)
+        : invoiceDue;
     const insuranceBalanceDue = activeInvoices.reduce(
       (s, inv) =>
         s + Math.max(0, Number(inv.insuranceShare || 0) - Number(inv.insurancePaidAmount || 0)),

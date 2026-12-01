@@ -208,6 +208,10 @@ interface ClinicContextValue {
   clearResolvedSyncErrors: () => void;
   clearAllSyncErrors: () => void;
   ensureCsvPatientSynced: (patientId: string) => Promise<void>;
+  ensureCsvInvoiceSynced: (invoiceId: string) => Promise<void>;
+  deletedCsvIds: Record<string, string[]>;
+  upsertCsvClinicalActOverride: (act: PatientClinicalAct) => void;
+  markCsvClinicalActDeleted: (actId: string) => void;
   fetchClinicalNotesForExport: () => Promise<ClinicalNote[]>;
   favoritePatientIds: string[];
   toggleFavoritePatient: (patientId: string) => void;
@@ -306,14 +310,15 @@ const FIRESTORE_ALLOWED_FIELDS: Record<string, string[]> = {
     'lockedVersion', 'createdBy',
   ],
   invoices: [
-    'invoiceNumber', 'patientId', 'patientName', 'practitionerId', 'practitionerName', 'planId',
+    'invoiceNumber', 'patientId', 'patientName', 'practitionerId', 'practitionerName', 'planId', 'actId',
     'issueDate', 'dueDate', 'items', 'totalAmount', 'insuranceType', 'insuranceShare',
     'patientShare', 'paidAmount', 'insurancePaidAmount', 'status', 'insuranceClaimStatus', 'createdBy',
   ],
   payments: [
-    'receiptNumber', 'invoiceId', 'patientId', 'patientName', 'practitionerId', 'date',
+    'receiptNumber', 'invoiceId', 'patientId', 'patientName', 'practitionerId', 'practitionerName', 'date',
     'amount', 'method', 'payerType', 'isAdvance', 'chequeNumber', 'bankName',
-    'chequeDepositDate', 'notes', 'createdBy',
+    'chequeDepositDate', 'actCode', 'actName', 'actFees', 'previousPayment', 'remainingBalance', 'actIdRef',
+    'notes', 'createdBy',
   ],
   labOrders: [
     'orderNumber', 'patientId', 'patientName', 'practitionerId', 'practitionerName', 'labName',
@@ -400,6 +405,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [staffList, setStaffList] = useState<StaffMember[]>([]);
   const [csvBundle, setCsvBundle] = useState<CabinetCsvBundle | null>(null);
   const [deletedCsvIds, setDeletedCsvIds] = useState<Record<string, string[]>>({});
+  const [csvClinicalActOverrides, setCsvClinicalActOverrides] = useState<Record<string, PatientClinicalAct>>({});
   const [fsPatients, setFsPatients] = useState<Patient[]>([]);
   const [fsAppointments, setFsAppointments] = useState<Appointment[]>([]);
   const [fsBookingRequests, setFsBookingRequests] = useState<BookingRequest[]>([]);
@@ -655,6 +661,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setStaffList([]);
       setCsvBundle(null);
       setDeletedCsvIds({});
+      setCsvClinicalActOverrides({});
       setFsPatients([]);
       setFsAppointments([]);
       setFsBookingRequests([]);
@@ -671,6 +678,11 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setFsStockMovements([]);
       setAdminDocuments([]);
       setPendingMap({});
+      setSyncErrorLogs([]);
+      setFavoritePatientIds([]);
+      setActivityLogs([]);
+      setPrintableDocState(null);
+      setToastMessage(null);
       syncedCsvPatientIdsRef.current.clear();
       syncedCsvInvoiceIdsRef.current.clear();
       dispatchedSmsAptIdsRef.current.clear();
@@ -1139,9 +1151,35 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return fsBookingRequests;
   }, [hasValidSession, activeRole, fsBookingRequests]);
 
+  const upsertCsvClinicalActOverride = useCallback((act: PatientClinicalAct) => {
+    setCsvClinicalActOverrides((prev) => ({ ...prev, [act.id]: act }));
+  }, []);
+
+  const markCsvClinicalActDeleted = useCallback(
+    (actId: string) => {
+      setDeletedCsvIds((prev) => {
+        const current = prev.clinicalActs || [];
+        if (current.includes(actId)) return prev;
+        const next = { ...prev, clinicalActs: [...current, actId] };
+        if (user) {
+          try {
+            window.localStorage.setItem(`dentaflow_csv_deleted_${user.uid}`, JSON.stringify(next));
+          } catch {
+            // Ignore storage quota errors
+          }
+        }
+        return next;
+      });
+    },
+    [user]
+  );
+
   const clinicalActs = useMemo(() => {
     if (!hasValidSession || !user) return [];
-    const base = csvBundle?.clinicalActs || [];
+    const hiddenSet = new Set(deletedCsvIds.clinicalActs || []);
+    const base = (csvBundle?.clinicalActs || [])
+      .filter((a) => !hiddenSet.has(a.id))
+      .map((a) => csvClinicalActOverrides[a.id] || a);
     if (activeRole === 'collaborateur') {
       return base.filter((a) => a.practitionerId === user.uid);
     }
@@ -1154,7 +1192,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }));
     }
     return base;
-  }, [hasValidSession, user, activeRole, csvBundle]);
+  }, [hasValidSession, user, activeRole, csvBundle, deletedCsvIds, csvClinicalActOverrides]);
 
   const treatmentPlans = useMemo(() => {
     if (!hasValidSession || !user || activeRole === 'assistant') return [];
@@ -1377,24 +1415,6 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const signInWithGoogle = useCallback(async () => {
     setAuthError(null);
     const isInIframe = typeof window !== 'undefined' && window.self !== window.top;
-    const isStandaloneMobile =
-      typeof window !== 'undefined' &&
-      (window.matchMedia?.('(display-mode: standalone)').matches ||
-        (window.navigator as unknown as { standalone?: boolean }).standalone === true ||
-        window.location.protocol === 'capacitor:' ||
-        'Capacitor' in window) &&
-      /iphone|ipad|ipod|android/i.test(window.navigator.userAgent || '');
-
-    if (isStandaloneMobile && !isInIframe) {
-      try {
-        await signInWithRedirect(auth, googleProvider);
-        return;
-      } catch (redirectErr) {
-        const friendly = mapFirebaseAuthError(redirectErr);
-        setAuthError(friendly);
-        throw new Error(friendly);
-      }
-    }
 
     try {
       await signInWithPopup(auth, googleProvider);
@@ -1447,6 +1467,11 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setPreviewRole('titulaire');
     setSelectedPatientId(null);
     setAgendaFocus(null);
+    setFavoritePatientIds([]);
+    setActivityLogs([]);
+    setPrintableDocState(null);
+    setToastMessage(null);
+    setSyncErrorLogs([]);
     await signOut(auth);
   }, []);
 
@@ -2226,7 +2251,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           if (actualRole !== 'titulaire') {
             throw new Error('Modification d’un paiement réservée au Praticien Titulaire.');
           }
-          return pickKeys(['notes', 'chequeDepositDate']);
+          return pickKeys(['date', 'method', 'chequeNumber', 'bankName', 'chequeDepositDate', 'notes', 'patientName']);
         }
         case 'labOrders': {
           if (isCreate) {
@@ -2257,7 +2282,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           if (actualRole !== 'titulaire') {
             throw new Error('Modification de document médical réservée au Praticien Titulaire.');
           }
-          return pickKeys(['title', 'prescriptions', 'bodyText']);
+          return pickKeys(['title', 'prescriptions', 'bodyText', 'patientName']);
         }
         case 'recalls': {
           if (actualRole === 'assistant') {
@@ -2269,7 +2294,10 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             }
             return rawData;
           }
-          return pickKeys(['channel', 'status', 'deliveryStatus', 'providerMessageId', 'lastSentAt', 'dueDate', 'notes']);
+          if (actualRole === 'titulaire') {
+            return pickKeys(['channel', 'status', 'deliveryStatus', 'providerMessageId', 'lastSentAt', 'dueDate', 'reason', 'notes', 'patientName', 'patientPhone']);
+          }
+          return pickKeys(['channel', 'status', 'deliveryStatus', 'providerMessageId', 'lastSentAt', 'dueDate', 'reason', 'notes']);
         }
         case 'cashClosures': {
           if (isCreate) {
@@ -2518,6 +2546,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       user,
       actualRole,
       csvBundle,
+      fsInvoices,
       projectWriteDataForRole,
       ensureCsvPatientSynced,
       ensureCsvInvoiceSynced,
@@ -2533,7 +2562,9 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       throw new Error('Suppression non autorisée : action réservée au Praticien Titulaire.');
     }
     try {
-      if (id.startsWith('csv_')) {
+      if (collectionName === 'clinicalActs' && id.startsWith('csv_')) {
+        markCsvClinicalActDeleted(id);
+      } else if (id.startsWith('csv_')) {
         const snap = await getDoc(doc(db, collectionName, id));
         if (snap.exists()) {
           await deleteDoc(doc(db, collectionName, id));
@@ -2578,7 +2609,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       });
     }
     },
-    [hasValidSession, actualRole, user, logActivity]
+    [hasValidSession, actualRole, user, logActivity, markCsvClinicalActDeleted]
   );
 
   const incrementCounter = useCallback(
@@ -3552,6 +3583,10 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       clearResolvedSyncErrors,
       clearAllSyncErrors,
       ensureCsvPatientSynced,
+      ensureCsvInvoiceSynced,
+      deletedCsvIds,
+      upsertCsvClinicalActOverride,
+      markCsvClinicalActDeleted,
       fetchClinicalNotesForExport,
       favoritePatientIds,
       toggleFavoritePatient,
@@ -3627,6 +3662,10 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       clearResolvedSyncErrors,
       clearAllSyncErrors,
       ensureCsvPatientSynced,
+      ensureCsvInvoiceSynced,
+      deletedCsvIds,
+      upsertCsvClinicalActOverride,
+      markCsvClinicalActDeleted,
       fetchClinicalNotesForExport,
       favoritePatientIds,
       toggleFavoritePatient,

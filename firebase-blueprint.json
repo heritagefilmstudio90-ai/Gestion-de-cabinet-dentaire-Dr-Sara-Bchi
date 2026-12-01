@@ -101,7 +101,7 @@
       "properties": {
         "patientId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "title": { "type": "string", "minLength": 1, "maxLength": 150 },
-        "category": { "type": "string", "enum": ["Photo Clinique", "Cliché Intra-oral", "Panoramique", "Rétro-alvéolaire", "Téléradiographie", "Photo Avant", "Photo Après", "Document"] },
+        "category": { "type": "string", "enum": ["Photo Clinique", "Cliché Intra-oral", "Panoramique", "Rétro-alvéolaire", "Téléradiographie", "Photo Avant", "Photo Après", "Ordonnance", "Rapport médical", "Compte-rendu", "Feuille de soins", "Document"] },
         "toothRef": { "type": "string", "maxLength": 30 },
         "date": { "type": "string", "maxLength": 20 },
         "dataUrl": { "type": "string", "maxLength": 900000 },
@@ -118,6 +118,7 @@
       "properties": {
         "patientId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "date": { "type": "string", "maxLength": 30 },
+        "realizationDate": { "type": "string", "maxLength": 30 },
         "practitionerId": { "type": "string", "maxLength": 128 },
         "practitionerName": { "type": "string", "maxLength": 120 },
         "tooth": { "type": "string", "maxLength": 20 },
@@ -127,9 +128,13 @@
         "materials": { "type": "string", "maxLength": 200 },
         "report": { "type": "string", "maxLength": 1000 },
         "amount": { "type": "number" },
+        "status": { "type": "string", "enum": ["En attente", "En cours", "Fini"] },
+        "paidAmount": { "type": "number" },
+        "invoiceId": { "type": "string", "maxLength": 128 },
         "billed": { "type": "boolean" },
         "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["patientId", "date", "practitionerId", "practitionerName", "actName", "amount", "billed", "createdBy", "createdAt"]
     },
@@ -229,6 +234,7 @@
         "practitionerId": { "type": "string", "maxLength": 128 },
         "practitionerName": { "type": "string", "maxLength": 120 },
         "planId": { "type": "string", "maxLength": 128 },
+        "actId": { "type": "string", "maxLength": 128 },
         "issueDate": { "type": "string", "maxLength": 20 },
         "dueDate": { "type": "string", "maxLength": 20 },
         "items": { "type": "array" },
@@ -256,6 +262,7 @@
         "patientId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "patientName": { "type": "string", "minLength": 1, "maxLength": 150 },
         "practitionerId": { "type": "string", "maxLength": 128 },
+        "practitionerName": { "type": "string", "maxLength": 120 },
         "date": { "type": "string", "maxLength": 20 },
         "amount": { "type": "number" },
         "method": { "type": "string", "enum": ["Espèces", "Carte bancaire", "Virement", "Chèque", "Solde Portefeuille"] },
@@ -264,6 +271,12 @@
         "chequeNumber": { "type": "string", "maxLength": 60 },
         "bankName": { "type": "string", "maxLength": 80 },
         "chequeDepositDate": { "type": "string", "maxLength": 20 },
+        "actCode": { "type": "string", "maxLength": 30 },
+        "actName": { "type": "string", "maxLength": 150 },
+        "actFees": { "type": "number" },
+        "previousPayment": { "type": "number" },
+        "remainingBalance": { "type": "number" },
+        "actIdRef": { "type": "string", "maxLength": 128 },
         "notes": { "type": "string", "maxLength": 250 },
         "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "createdAt": { "type": "string", "format": "date-time" }

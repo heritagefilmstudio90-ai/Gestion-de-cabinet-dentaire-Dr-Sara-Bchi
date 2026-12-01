@@ -4,11 +4,13 @@ import {
   ArrowUpRight,
   BarChart3,
   Calendar,
+  Check,
   CheckCircle2,
   Clock,
   MessageCircle,
   MoreHorizontal,
   Package,
+  Pencil,
   Phone,
   Plus,
   RefreshCw,
@@ -38,6 +40,7 @@ import {
   StatColumnItem,
 } from './AnalyticsPrimitives';
 import { AccessDeniedView } from './AccessDeniedView';
+import { ConfirmActionModal } from './ConfirmActionModal';
 import { canAccessSection } from '../types/dental';
 
 function addMinutesToTime(startTime: string, durationMinutes: number): string {
@@ -189,8 +192,11 @@ export const DashboardView: React.FC = () => {
   const [adminDocCategoryFilter, setAdminDocCategoryFilter] = useState<'all' | AdminDocumentCategory>('all');
   const [showAdminDocModal, setShowAdminDocModal] = useState(false);
   const [editingAdminDoc, setEditingAdminDoc] = useState<AdminDocument | null>(null);
+  const [adminDocModalMode, setAdminDocModalMode] = useState<'create' | 'edit' | 'renew'>('create');
   const [savingAdminDoc, setSavingAdminDoc] = useState(false);
   const [busyRecallId, setBusyRecallId] = useState<string | null>(null);
+  const [busyAptId, setBusyAptId] = useState<string | null>(null);
+  const [confirmDeleteAdminDoc, setConfirmDeleteAdminDoc] = useState<AdminDocument | null>(null);
   const [deletingAdminDocId, setDeletingAdminDocId] = useState<string | null>(null);
   const [adminDocForm, setAdminDocForm] = useState<{
     title: string;
@@ -722,6 +728,7 @@ export const DashboardView: React.FC = () => {
 
   const openNewAdminDocModal = () => {
     setEditingAdminDoc(null);
+    setAdminDocModalMode('create');
     setAdminDocForm({
       title: '',
       category: 'Licence logicielle',
@@ -734,8 +741,24 @@ export const DashboardView: React.FC = () => {
     setShowAdminDocModal(true);
   };
 
+  const openEditAdminDocModal = (docItem: AdminDocument) => {
+    setEditingAdminDoc(docItem);
+    setAdminDocModalMode('edit');
+    setAdminDocForm({
+      title: docItem.title,
+      category: docItem.category,
+      provider: docItem.provider,
+      reference: docItem.reference || '',
+      expiryDate: docItem.expiryDate,
+      alertDaysBefore: docItem.alertDaysBefore || 45,
+      notes: docItem.notes || '',
+    });
+    setShowAdminDocModal(true);
+  };
+
   const openRenewAdminDocModal = (docItem: AdminDocument) => {
     setEditingAdminDoc(docItem);
+    setAdminDocModalMode('renew');
     const baseIso = docItem.expiryDate >= today ? docItem.expiryDate : today;
     setAdminDocForm({
       title: docItem.title,
@@ -747,6 +770,19 @@ export const DashboardView: React.FC = () => {
       notes: docItem.notes || '',
     });
     setShowAdminDocModal(true);
+  };
+
+  const handleConfirmDashboardAppointment = async (aptId: string, patientName: string) => {
+    if (!permissions.canEditAppointments || busyAptId === aptId) return;
+    setBusyAptId(aptId);
+    try {
+      await saveRecord('appointments', aptId, { status: 'Confirmé' }, false);
+      showToast(`Rendez-vous confirmé pour ${patientName}.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Impossible de confirmer le rendez-vous.', 'error');
+    } finally {
+      setBusyAptId(null);
+    }
   };
 
   const handleSaveAdminDoc = async (e: React.FormEvent) => {
@@ -811,6 +847,7 @@ export const DashboardView: React.FC = () => {
     setDeletingAdminDocId(docItem.id);
     try {
       await removeRecord('adminDocuments', docItem.id);
+      setConfirmDeleteAdminDoc(null);
       showToast(`Document « ${docItem.title} » supprimé.`, 'info');
     } catch (err) {
       showToast(
@@ -1643,9 +1680,23 @@ export const DashboardView: React.FC = () => {
                             </p>
                           </div>
                         </div>
-                        <span className="rounded-full bg-[#1598C7] px-3 py-1 text-[11px] font-semibold text-white font-mono tabular-nums shrink-0">
-                          {apt.startTime}
-                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {apt.status === 'En attente' && permissions.canEditAppointments && (
+                            <button
+                              type="button"
+                              disabled={busyAptId === apt.id}
+                              onClick={() => void handleConfirmDashboardAppointment(apt.id, apt.patientName)}
+                              title="Confirmer le rendez-vous"
+                              className="inline-flex items-center gap-1 rounded-full bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-60"
+                            >
+                              <Check className="h-3 w-3" />
+                              <span>Confirmer</span>
+                            </button>
+                          )}
+                          <span className="rounded-full bg-[#1598C7] px-3 py-1 text-[11px] font-semibold text-white font-mono tabular-nums">
+                            {apt.startTime}
+                          </span>
+                        </div>
                       </div>
                     );
                   })
@@ -1682,9 +1733,23 @@ export const DashboardView: React.FC = () => {
                           </p>
                         </div>
                       </div>
-                      <span className="rounded-full bg-[#1598C7] px-3 py-1 text-[11px] font-semibold text-white font-mono tabular-nums shrink-0">
-                        {apt.startTime}
-                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {apt.status === 'En attente' && permissions.canEditAppointments && (
+                          <button
+                            type="button"
+                            disabled={busyAptId === apt.id}
+                            onClick={() => void handleConfirmDashboardAppointment(apt.id, apt.patientName)}
+                            title="Confirmer le rendez-vous"
+                            className="inline-flex items-center gap-1 rounded-full bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-60"
+                          >
+                            <Check className="h-3 w-3" />
+                            <span>Confirmer</span>
+                          </button>
+                        )}
+                        <span className="rounded-full bg-[#1598C7] px-3 py-1 text-[11px] font-semibold text-white font-mono tabular-nums">
+                          {apt.startTime}
+                        </span>
+                      </div>
                     </div>
                   ))
                 )}
@@ -2048,6 +2113,15 @@ export const DashboardView: React.FC = () => {
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
+                          onClick={() => openEditAdminDocModal(docItem)}
+                          title="Modifier ce document"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors whitespace-nowrap"
+                        >
+                          <Pencil className="h-3 w-3 shrink-0" />
+                          <span>Modifier</span>
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => openRenewAdminDocModal(docItem)}
                           className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors whitespace-nowrap"
                         >
@@ -2058,7 +2132,7 @@ export const DashboardView: React.FC = () => {
                           <button
                             type="button"
                             disabled={deletingAdminDocId === docItem.id}
-                            onClick={() => handleDeleteAdminDoc(docItem)}
+                            onClick={() => setConfirmDeleteAdminDoc(docItem)}
                             aria-label={`Supprimer ${docItem.title}`}
                             title="Supprimer ce suivi"
                             className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors disabled:opacity-50"
@@ -2093,7 +2167,9 @@ export const DashboardView: React.FC = () => {
               <div className="flex items-center gap-2">
                 <ShieldAlert className="h-4 w-4 text-[#1598C7] dark:text-sky-400" />
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  {editingAdminDoc
+                  {adminDocModalMode === 'edit'
+                    ? 'Modifier le document administratif'
+                    : adminDocModalMode === 'renew'
                     ? 'Renouveler / Mettre à jour l’échéance'
                     : 'Nouvelle licence ou contrat d’entretien'}
                 </h3>
@@ -2181,9 +2257,9 @@ export const DashboardView: React.FC = () => {
                   />
                 </div>
 
-                <div>
+                <div className="min-w-0">
                   <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Date d'expiration *
+                    Date d&apos;expiration *
                   </label>
                   <input
                     required
@@ -2192,7 +2268,7 @@ export const DashboardView: React.FC = () => {
                     onChange={(e) =>
                       setAdminDocForm({ ...adminDocForm, expiryDate: e.target.value })
                     }
-                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono tabular-nums"
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono tabular-nums"
                   />
                 </div>
 
@@ -2247,8 +2323,10 @@ export const DashboardView: React.FC = () => {
                 >
                   {savingAdminDoc
                     ? 'Enregistrement...'
-                    : editingAdminDoc
-                    ? 'Valider le renouvellement'
+                    : adminDocModalMode === 'edit'
+                    ? 'Enregistrer les modifications'
+                    : adminDocModalMode === 'renew'
+                    ? 'Confirmer le renouvellement'
                     : 'Ajouter au suivi'}
                 </button>
               </div>
@@ -2256,6 +2334,23 @@ export const DashboardView: React.FC = () => {
           </div>
         </div>
       )}
+
+      <ConfirmActionModal
+        open={Boolean(confirmDeleteAdminDoc)}
+        tone="danger"
+        title="Supprimer ce document administratif ?"
+        description={
+          confirmDeleteAdminDoc
+            ? `Confirmez-vous la suppression définitive du suivi « ${confirmDeleteAdminDoc.title} » (${confirmDeleteAdminDoc.provider}) ?`
+            : ''
+        }
+        confirmLabel="Supprimer définitivement"
+        busy={Boolean(confirmDeleteAdminDoc && deletingAdminDocId === confirmDeleteAdminDoc.id)}
+        onCancel={() => setConfirmDeleteAdminDoc(null)}
+        onConfirm={() => {
+          if (confirmDeleteAdminDoc) void handleDeleteAdminDoc(confirmDeleteAdminDoc);
+        }}
+      />
     </div>
   );
 };

@@ -96,7 +96,40 @@ import { ThemeProvider } from './context/ThemeContext';
 import { useAppointmentNotifications } from './hooks/useAppointmentNotifications';
 import { useFullscreen } from './hooks/useFullscreen';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
-import { formatDateFR, formatMAD, todayISO } from './lib/formatters';
+import { formatDateFR, formatMAD, matchesSearchTokens, todayISO } from './lib/formatters';
+
+function extractIsoDateFromUnknown(value: unknown): string {
+  if (!value) return '';
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return '';
+    if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) return trimmed.slice(0, 10);
+    const frMatch = trimmed.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+    if (frMatch) return `${frMatch[3]}-${frMatch[2]}-${frMatch[1]}`;
+    const parsed = new Date(trimmed);
+    if (!Number.isNaN(parsed.getTime())) {
+      return `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, '0')}-${String(parsed.getDate()).padStart(2, '0')}`;
+    }
+    return '';
+  }
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return '';
+    return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`;
+  }
+  if (typeof value === 'object') {
+    const maybeTs = value as { toDate?: () => Date; seconds?: number };
+    let dt: Date | null = null;
+    if (typeof maybeTs.toDate === 'function') {
+      dt = maybeTs.toDate();
+    } else if (typeof maybeTs.seconds === 'number') {
+      dt = new Date(maybeTs.seconds * 1000);
+    }
+    if (dt && !Number.isNaN(dt.getTime())) {
+      return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+    }
+  }
+  return '';
+}
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -301,6 +334,8 @@ const ClinicShell: React.FC = () => {
   const [modulesMenuOpen, setModulesMenuOpen] = useState(false);
   const [quickSearch, setQuickSearch] = useState('');
   const [quickFilter, setQuickFilter] = useState<'all' | 'favorites' | 'in_care' | 'unpaid'>('all');
+  const [quickDateField, setQuickDateField] = useState<'lastVisit' | 'createdAt'>('lastVisit');
+  const [quickDateValue, setQuickDateValue] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [hoveredBookingTooltip, setHoveredBookingTooltip] = useState<{
     patientId: string;
@@ -412,6 +447,7 @@ const ClinicShell: React.FC = () => {
         setHoveredBookingTooltip(null);
         setQuickSearch('');
         setQuickFilter('all');
+        setQuickDateValue('');
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -422,6 +458,7 @@ const ClinicShell: React.FC = () => {
         setHoveredBookingTooltip(null);
         setQuickSearch('');
         setQuickFilter('all');
+        setQuickDateValue('');
       }
     };
     const handleAndroidBack = (event: Event) => {
@@ -446,6 +483,7 @@ const ClinicShell: React.FC = () => {
         setHoveredBookingTooltip(null);
         setQuickSearch('');
         setQuickFilter('all');
+        setQuickDateValue('');
         return;
       }
       if (modulesMenuOpen) {
@@ -513,6 +551,12 @@ const ClinicShell: React.FC = () => {
   const lastVisitDateByPatient = useMemo(() => {
     const today = todayISO();
     const latestByPatient = new Map<string, { date: string; startTime: string }>();
+    for (const p of patients) {
+      const csvLast = extractIsoDateFromUnknown(p.lastAppointmentDate);
+      if (csvLast) {
+        latestByPatient.set(p.id, { date: csvLast, startTime: '00:00' });
+      }
+    }
     for (const apt of appointments) {
       if (!apt.patientId || !apt.date) continue;
       if (apt.status === 'Annulé' || apt.status === 'Absent') continue;
@@ -538,7 +582,20 @@ const ClinicShell: React.FC = () => {
       result.set(key, val.date);
     });
     return result;
-  }, [appointments]);
+  }, [patients, appointments]);
+
+  const createdDateByPatient = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of patients) {
+      const createdIso =
+        extractIsoDateFromUnknown(p.csvCreatedAt) ||
+        extractIsoDateFromUnknown(p.createdAt);
+      if (createdIso) {
+        map.set(p.id, createdIso);
+      }
+    }
+    return map;
+  }, [patients]);
 
   const recentConsultationReasonsByPatient = useMemo(() => {
     const today = todayISO();
@@ -577,20 +634,49 @@ const ClinicShell: React.FC = () => {
   }, [appointments]);
 
   const quickSearchBaseMatches = useMemo(() => {
-    const q = quickSearch.trim().toLowerCase();
-    const list = q
-      ? patients.filter((p) =>
-          `${p.fullName || ''} ${p.firstName} ${p.lastName} ${p.fileNumber} ${p.phone} ${p.cin || ''}`
-            .toLowerCase()
-            .includes(q)
+    const q = quickSearch.trim();
+    const favSet = new Set(favoritePatientIds);
+    let list: Patient[];
+
+    if (q) {
+      list = patients.filter((p) =>
+        matchesSearchTokens(
+          `${p.fullName || ''} ${p.firstName} ${p.lastName} ${p.fileNumber} ${p.phone} ${p.cin || ''}`,
+          q
         )
-      : [...patients].sort((a, b) => {
-          const aFav = favoritePatientIds.includes(a.id) ? 0 : 1;
-          const bFav = favoritePatientIds.includes(b.id) ? 0 : 1;
-          return aFav - bFav;
-        });
+      );
+    } else if (favSet.size === 0) {
+      list = patients;
+    } else {
+      const favs: Patient[] = [];
+      const rest: Patient[] = [];
+      for (const p of patients) {
+        if (favSet.has(p.id)) favs.push(p);
+        else rest.push(p);
+      }
+      list = [...favs, ...rest];
+    }
+
+    if (quickDateValue) {
+      list = list.filter((p) => {
+        const targetDate =
+          quickDateField === 'createdAt'
+            ? createdDateByPatient.get(p.id)
+            : lastVisitDateByPatient.get(p.id);
+        return targetDate === quickDateValue;
+      });
+    }
+
     return list;
-  }, [patients, quickSearch, favoritePatientIds]);
+  }, [
+    patients,
+    quickSearch,
+    favoritePatientIds,
+    quickDateValue,
+    quickDateField,
+    createdDateByPatient,
+    lastVisitDateByPatient,
+  ]);
 
   const quickFilterCounts = useMemo(
     () => ({
@@ -611,8 +697,16 @@ const ClinicShell: React.FC = () => {
       }
       return true;
     });
-    return filtered.slice(0, 8);
-  }, [quickSearchBaseMatches, quickFilter, favoritePatientIds, inCarePatientIds, unpaidBalanceByPatient, permissions.canViewFinancialTotals]);
+    return filtered.slice(0, quickDateValue ? 25 : 8);
+  }, [
+    quickSearchBaseMatches,
+    quickFilter,
+    quickDateValue,
+    favoritePatientIds,
+    inCarePatientIds,
+    unpaidBalanceByPatient,
+    permissions.canViewFinancialTotals,
+  ]);
 
   if (authLoading) {
     return <ClinicSplashLoader subtitle="Initialisation sécurisée du cabinet..." />;
@@ -988,7 +1082,7 @@ const ClinicShell: React.FC = () => {
                 <Search className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
               </button>
 
-              {(searchOpen || quickSearch.trim().length > 0) && (
+              {(searchOpen || quickSearch.trim().length > 0 || quickDateValue.length > 0) && (
                 <div
                   className={`${
                     searchOpen ? 'flex' : 'hidden 2xl:flex'
@@ -1049,6 +1143,45 @@ const ClinicShell: React.FC = () => {
                     })}
                   </div>
 
+                  {/* Filtre par date (dernière visite ou date de création) */}
+                  <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2 shrink-0">
+                    <Calendar className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
+                    <select
+                      aria-label="Critère de filtre par date"
+                      value={quickDateField}
+                      onChange={(e) => setQuickDateField(e.target.value as 'lastVisit' | 'createdAt')}
+                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 focus:border-sky-500 focus:outline-none"
+                    >
+                      <option value="lastVisit">Dernière visite</option>
+                      <option value="createdAt">Date de création</option>
+                    </select>
+                    <input
+                      type="date"
+                      aria-label="Sélectionner une date pour filtrer les patients"
+                      value={quickDateValue}
+                      onChange={(e) => setQuickDateValue(e.target.value)}
+                      className="flex-1 min-w-0 sm:min-w-[130px] rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1 font-mono text-[11px] text-slate-800 dark:text-slate-100 focus:border-sky-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setQuickDateValue(todayISO())}
+                      className="rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap"
+                    >
+                      Aujourd&apos;hui
+                    </button>
+                    {quickDateValue && (
+                      <button
+                        type="button"
+                        onClick={() => setQuickDateValue('')}
+                        aria-label="Réinitialiser le filtre de date"
+                        title="Effacer la date"
+                        className="rounded-md p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+
                   {quickSearchMatches.length > 0 ? (
                     <div
                       onScroll={() => setHoveredBookingTooltip(null)}
@@ -1059,6 +1192,7 @@ const ClinicShell: React.FC = () => {
                         const isInCare = inCarePatientIds.has(pat.id);
                         const unpaidDue = unpaidBalanceByPatient.get(pat.id) || 0;
                         const lastVisitDate = lastVisitDateByPatient.get(pat.id);
+                        const createdDate = createdDateByPatient.get(pat.id);
                         return (
                           <div
                             key={pat.id}
@@ -1091,6 +1225,7 @@ const ClinicShell: React.FC = () => {
                                 openPatientFile(pat.id);
                                 setQuickSearch('');
                                 setQuickFilter('all');
+                                setQuickDateValue('');
                                 setHoveredBookingTooltip(null);
                                 setSearchOpen(false);
                               }}
@@ -1106,6 +1241,14 @@ const ClinicShell: React.FC = () => {
                                   <span className="font-mono tabular-nums font-medium text-slate-700 dark:text-slate-200">
                                     {lastVisitDate ? formatDateFR(lastVisitDate) : 'Aucune'}
                                   </span>
+                                  {quickDateField === 'createdAt' && (
+                                    <>
+                                      {' · Créé le : '}
+                                      <span className="font-mono tabular-nums font-medium text-slate-700 dark:text-slate-200">
+                                        {createdDate ? formatDateFR(createdDate) : '—'}
+                                      </span>
+                                    </>
+                                  )}
                                 </span>
                               </p>
                               <p className="font-mono text-[10px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
@@ -1161,6 +1304,7 @@ const ClinicShell: React.FC = () => {
                                   setQuickAppointmentPatient(pat);
                                   setQuickSearch('');
                                   setQuickFilter('all');
+                                  setQuickDateValue('');
                                   setHoveredBookingTooltip(null);
                                   setSearchOpen(false);
                                 }}
@@ -1177,8 +1321,8 @@ const ClinicShell: React.FC = () => {
                     </div>
                   ) : (
                     <div className="px-3.5 py-4 text-xs text-slate-500 dark:text-slate-400">
-                      {quickSearch.trim().length > 0
-                        ? `Aucun patient trouvé pour « ${quickSearch.trim()} » avec ce filtre.`
+                      {quickSearch.trim().length > 0 || quickDateValue
+                        ? `Aucun patient trouvé${quickSearch.trim() ? ` pour « ${quickSearch.trim()} »` : ''}${quickDateValue ? ` (${quickDateField === 'createdAt' ? 'création' : 'dernière visite'} le ${formatDateFR(quickDateValue)})` : ''} avec ce filtre.`
                         : 'Aucun patient ne correspond à ce filtre.'}
                     </div>
                   )}

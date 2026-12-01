@@ -2,6 +2,8 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import dotenv from 'dotenv';
 import {
   captureWebhookRawBody,
@@ -300,68 +302,32 @@ async function verifyFirebaseBearerToken(authHeader?: string): Promise<{
   }
 }
 
-async function verifyClinicSettingsWriter(authHeader?: string): Promise<{
-  uid: string;
-  email?: string;
-  role: string;
-} | null> {
+type ClinicStaffRole = 'titulaire' | 'collaborateur' | 'secretaire' | 'assistant';
+
+type RoleAuthResult =
+  | { ok: true; user: { uid: string; email?: string; role: ClinicStaffRole } }
+  | { ok: false; status: 401 | 403; error: string };
+
+async function resolveClinicStaffRole(authHeader?: string): Promise<RoleAuthResult> {
   const authUser = await verifyFirebaseBearerToken(authHeader);
-  if (!authUser) return null;
+  if (!authUser) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'Authentification Firebase requise.',
+    };
+  }
 
   const idToken = authHeader!.slice('Bearer '.length).trim();
   if (!firebaseConfig.projectId) {
-    return (authUser.email || '').toLowerCase() === BOOTSTRAP_ADMIN_EMAIL
-      ? { uid: authUser.uid, email: authUser.email, role: 'titulaire' }
-      : null;
-  }
-
-  try {
-    const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
-    const staffUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-      firebaseConfig.projectId
-    )}/databases/${encodeURIComponent(dbId)}/documents/staff/${encodeURIComponent(authUser.uid)}`;
-    const resp = await fetch(staffUrl, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${idToken}` },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (resp.ok) {
-      const docJson = (await resp.json()) as {
-        fields?: {
-          role?: { stringValue?: string };
-          active?: { booleanValue?: boolean };
-        };
-      };
-      const role = docJson.fields?.role?.stringValue || '';
-      const active = docJson.fields?.active?.booleanValue === true;
-      if (active && role === 'titulaire') {
-        return { uid: authUser.uid, email: authUser.email, role };
-      }
-      return null;
+    if ((authUser.email || '').toLowerCase() === BOOTSTRAP_ADMIN_EMAIL) {
+      return { ok: true, user: { uid: authUser.uid, email: authUser.email, role: 'titulaire' } };
     }
-  } catch {
-    // Fall back to bootstrap admin check only when verified email matches
-  }
-
-  if (authUser.emailVerified && (authUser.email || '').toLowerCase() === BOOTSTRAP_ADMIN_EMAIL) {
-    return { uid: authUser.uid, email: authUser.email, role: 'titulaire' };
-  }
-  return null;
-}
-
-async function verifyClinicStaffReader(authHeader?: string): Promise<{
-  uid: string;
-  email?: string;
-  role: string;
-} | null> {
-  const authUser = await verifyFirebaseBearerToken(authHeader);
-  if (!authUser) return null;
-
-  const idToken = authHeader!.slice('Bearer '.length).trim();
-  if (!firebaseConfig.projectId) {
-    return (authUser.email || '').toLowerCase() === BOOTSTRAP_ADMIN_EMAIL
-      ? { uid: authUser.uid, email: authUser.email, role: 'titulaire' }
-      : null;
+    return {
+      ok: false,
+      status: 403,
+      error: 'Accès réservé au personnel actif du cabinet.',
+    };
   }
 
   try {
@@ -387,18 +353,140 @@ async function verifyClinicStaffReader(authHeader?: string): Promise<{
         active &&
         (role === 'titulaire' || role === 'collaborateur' || role === 'secretaire' || role === 'assistant')
       ) {
-        return { uid: authUser.uid, email: authUser.email, role };
+        return { ok: true, user: { uid: authUser.uid, email: authUser.email, role } };
       }
-      return null;
+      return {
+        ok: false,
+        status: 403,
+        error: 'Compte personnel inactif ou rôle non autorisé.',
+      };
     }
   } catch {
     // Fall back to bootstrap admin check only when verified email matches
   }
 
   if (authUser.emailVerified && (authUser.email || '').toLowerCase() === BOOTSTRAP_ADMIN_EMAIL) {
-    return { uid: authUser.uid, email: authUser.email, role: 'titulaire' };
+    return { ok: true, user: { uid: authUser.uid, email: authUser.email, role: 'titulaire' } };
   }
-  return null;
+  return {
+    ok: false,
+    status: 403,
+    error: 'Accès réservé au personnel actif du cabinet.',
+  };
+}
+
+async function requireClinicRole(
+  authHeader: string | undefined,
+  allowedRoles: ClinicStaffRole[],
+  forbiddenMessage: string
+): Promise<RoleAuthResult> {
+  const res = await resolveClinicStaffRole(authHeader);
+  if (!res.ok) {
+    return res;
+  }
+  if (!allowedRoles.includes(res.user.role)) {
+    return {
+      ok: false,
+      status: 403,
+      error: forbiddenMessage,
+    };
+  }
+  return res;
+}
+
+async function verifyClinicSettingsWriter(authHeader?: string): Promise<{
+  uid: string;
+  email?: string;
+  role: string;
+} | null> {
+  const res = await requireClinicRole(
+    authHeader,
+    ['titulaire'],
+    'Accès réservé au Praticien Titulaire authentifié.'
+  );
+  return res.ok ? res.user : null;
+}
+
+function isDisallowedIpAddress(ipRaw: string): boolean {
+  const ip = ipRaw.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  if (!ip) return true;
+
+  if (ip.startsWith('::ffff:')) {
+    return isDisallowedIpAddress(ip.slice('::ffff:'.length));
+  }
+
+  const version = net.isIP(ip);
+  if (version === 4) {
+    const octets = ip.split('.').map(Number);
+    if (octets.length !== 4 || octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) {
+      return true;
+    }
+    const [a, b] = octets;
+    if (a === 0 || a === 10 || a === 127) return true; // Current network, RFC1918, Loopback
+    if (a === 169 && b === 254) return true; // Link-local & Cloud Metadata
+    if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
+    if (a === 192 && b === 168) return true; // RFC1918
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT RFC6598
+    if (a === 192 && b === 0) return true; // IETF protocol assignments
+    if (a === 198 && (b === 18 || b === 19)) return true; // Benchmarking
+    if (a >= 224) return true; // Multicast & Reserved
+    return false;
+  }
+
+  if (version === 6) {
+    if (ip === '::' || ip === '::1') return true;
+    if (ip.startsWith('fc') || ip.startsWith('fd')) return true; // ULA fc00::/7
+    if (/^fe[89ab]/.test(ip)) return true; // Link-local fe80::/10
+    if (ip.startsWith('ff')) return true; // Multicast ff00::/8
+    if (ip.startsWith('2001:db8:')) return true; // Documentation
+    return false;
+  }
+
+  return true;
+}
+
+async function validateExternalWebhookTarget(url: URL): Promise<string | null> {
+  const hostname = url.hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!hostname) {
+    return 'Nom d’hôte manquant dans l’URL du webhook.';
+  }
+  if (
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal') ||
+    hostname === 'metadata.google.internal' ||
+    hostname === 'metadata'
+  ) {
+    return "Adresse interne / locale non autorisée : utilisez un chemin /api/... ou une URL HTTPS publique.";
+  }
+
+  if (net.isIP(hostname) !== 0) {
+    if (isDisallowedIpAddress(hostname)) {
+      return "Adresse IP privée, locale ou réservée non autorisée pour les tests externes.";
+    }
+    return null;
+  }
+
+  // Reject hex/octal/integer encoded IP tricks (e.g. http://2130706433 or http://0x7f000001)
+  if (/^(0x[0-9a-f]+|0[0-7]+|\d+)$/i.test(hostname)) {
+    return "Format d'adresse numérique non autorisé.";
+  }
+
+  try {
+    const records = await dns.lookup(hostname, { all: true, verbatim: true });
+    if (!records || records.length === 0) {
+      return `Impossible de résoudre le nom de domaine « ${hostname} ».`;
+    }
+    for (const rec of records) {
+      if (isDisallowedIpAddress(rec.address)) {
+        return `Le domaine « ${hostname} » pointe vers une adresse IP privée ou réservée non autorisée.`;
+      }
+    }
+    return null;
+  } catch {
+    return `Résolution DNS impossible pour « ${hostname} ».`;
+  }
 }
 
 type WhatsAppDeliveryState = 'sent' | 'delivered' | 'read' | 'failed';
@@ -720,15 +808,20 @@ async function startServer() {
   });
 
   app.post('/api/sms/send', async (req, res) => {
-    const authUser = await verifyFirebaseBearerToken(req.headers.authorization);
-    if (!authUser) {
-      res.status(401).json({
+    const authResult = await requireClinicRole(
+      req.headers.authorization,
+      ['titulaire', 'collaborateur', 'secretaire'],
+      "Action non autorisée : l'envoi de rappels SMS est réservé aux praticiens et au secrétariat."
+    );
+    if (!authResult.ok) {
+      res.status(authResult.status).json({
         ok: false,
         delivered: false,
-        error: 'Authentification Firebase requise pour envoyer un SMS.',
+        error: authResult.error,
       });
       return;
     }
+    const authUser = authResult.user;
 
     const body = (req.body || {}) as {
       to?: unknown;
@@ -1037,15 +1130,20 @@ async function startServer() {
   });
 
   app.post('/api/whatsapp/send', async (req, res) => {
-    const authUser = await verifyFirebaseBearerToken(req.headers.authorization);
-    if (!authUser) {
-      res.status(401).json({
+    const authResult = await requireClinicRole(
+      req.headers.authorization,
+      ['titulaire', 'collaborateur', 'secretaire'],
+      "Action non autorisée : l'envoi de rappels WhatsApp est réservé aux praticiens et au secrétariat."
+    );
+    if (!authResult.ok) {
+      res.status(authResult.status).json({
         ok: false,
         delivered: false,
-        error: 'Authentification Firebase requise pour envoyer un rappel WhatsApp.',
+        error: authResult.error,
       });
       return;
     }
+    const authUser = authResult.user;
 
     const body = (req.body || {}) as {
       to?: unknown;
@@ -1449,11 +1547,15 @@ async function startServer() {
   });
 
   app.get('/api/whatsapp/message-statuses', async (req, res) => {
-    const staffUser = await verifyClinicStaffReader(req.headers.authorization);
-    if (!staffUser) {
-      res.status(403).json({
+    const authResult = await requireClinicRole(
+      req.headers.authorization,
+      ['titulaire', 'collaborateur', 'secretaire'],
+      'Accès réservé aux praticiens et au secrétariat actif du cabinet.'
+    );
+    if (!authResult.ok) {
+      res.status(authResult.status).json({
         ok: false,
-        error: 'Accès réservé au personnel actif du cabinet.',
+        error: authResult.error,
       });
       return;
     }
@@ -1527,11 +1629,15 @@ async function startServer() {
   app.post('/api/twilio/webhook', handleSmsOrTwilioPostWebhook);
 
   app.get('/api/diagnostics/webhooks', async (req, res) => {
-    const authUser = await verifyFirebaseBearerToken(req.headers.authorization);
-    if (!authUser) {
-      res.status(401).json({
+    const authResult = await requireClinicRole(
+      req.headers.authorization,
+      ['titulaire'],
+      'Diagnostics webhook réservés au Praticien Titulaire authentifié.'
+    );
+    if (!authResult.ok) {
+      res.status(authResult.status).json({
         ok: false,
-        error: 'Authentification Firebase requise pour consulter les diagnostics webhook.',
+        error: authResult.error,
       });
       return;
     }
@@ -1573,11 +1679,15 @@ async function startServer() {
   });
 
   app.delete('/api/diagnostics/webhooks', async (req, res) => {
-    const authUser = await verifyFirebaseBearerToken(req.headers.authorization);
-    if (!authUser) {
-      res.status(401).json({
+    const authResult = await requireClinicRole(
+      req.headers.authorization,
+      ['titulaire'],
+      'Effacement du journal webhook réservé au Praticien Titulaire authentifié.'
+    );
+    if (!authResult.ok) {
+      res.status(authResult.status).json({
         ok: false,
-        error: 'Authentification Firebase requise pour effacer le journal webhook.',
+        error: authResult.error,
       });
       return;
     }
@@ -1591,11 +1701,15 @@ async function startServer() {
   });
 
   app.post('/api/diagnostics/test-webhook', async (req, res) => {
-    const authUser = await verifyFirebaseBearerToken(req.headers.authorization);
-    if (!authUser) {
-      res.status(401).json({
+    const authResult = await requireClinicRole(
+      req.headers.authorization,
+      ['titulaire'],
+      'Test de connectivité webhook réservé au Praticien Titulaire authentifié.'
+    );
+    if (!authResult.ok) {
+      res.status(authResult.status).json({
         ok: false,
-        error: 'Authentification Firebase requise pour tester le webhook.',
+        error: authResult.error,
       });
       return;
     }
@@ -1626,7 +1740,16 @@ async function startServer() {
     try {
       if (!rawTarget || rawTarget.startsWith('/')) {
         const pathPart = rawTarget || defaultPath;
-        resolvedUrl = new URL(pathPart, `http://127.0.0.1:${PORT}`);
+        const candidateUrl = new URL(pathPart, `http://127.0.0.1:${PORT}`);
+        if (!publicWebhookPaths.has(candidateUrl.pathname)) {
+          res.status(400).json({
+            ok: false,
+            error:
+              'Chemin interne restreint aux routes webhook (/api/whatsapp/webhook, /api/sms/webhook, /api/twilio/webhook).',
+          });
+          return;
+        }
+        resolvedUrl = candidateUrl;
         isInternalDirect = true;
       } else {
         resolvedUrl = new URL(rawTarget);
@@ -1648,17 +1771,7 @@ async function startServer() {
     }
 
     if (!isInternalDirect) {
-      const hostname = resolvedUrl.hostname.toLowerCase();
-      const isPrivateHost =
-        hostname === 'localhost' ||
-        hostname === '127.0.0.1' ||
-        hostname === '::1' ||
-        hostname === '0.0.0.0' ||
-        hostname.startsWith('10.') ||
-        hostname.startsWith('192.168.') ||
-        hostname.startsWith('169.254.') ||
-        /^172\.(1[6-9]|2\d|3[0-1])\./.test(hostname);
-
+      const hostname = resolvedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '');
       const isSelfLocalPort =
         (hostname === '127.0.0.1' || hostname === 'localhost') &&
         (resolvedUrl.port === String(PORT) || resolvedUrl.port === '');
@@ -1669,13 +1782,15 @@ async function startServer() {
       } else if (isSelfLocalPort && publicWebhookPaths.has(resolvedUrl.pathname)) {
         resolvedUrl = new URL(`${resolvedUrl.pathname}${resolvedUrl.search}`, `http://127.0.0.1:${PORT}`);
         isInternalDirect = true;
-      } else if (isPrivateHost) {
-        res.status(400).json({
-          ok: false,
-          error:
-            "127.0.0.1 / adresse locale non joignable de l'extérieur : utilisez /api/whatsapp/webhook ou votre URL publique https://ais-pre-...",
-        });
-        return;
+      } else {
+        const ssrfError = await validateExternalWebhookTarget(resolvedUrl);
+        if (ssrfError) {
+          res.status(400).json({
+            ok: false,
+            error: ssrfError,
+          });
+          return;
+        }
       }
     }
 
@@ -1772,11 +1887,15 @@ async function startServer() {
   });
 
   app.post('/api/gateways/verify', async (req, res) => {
-    const authUser = await verifyFirebaseBearerToken(req.headers.authorization);
-    if (!authUser) {
-      res.status(401).json({
+    const authResult = await requireClinicRole(
+      req.headers.authorization,
+      ['titulaire'],
+      'Vérification des passerelles réservée au Praticien Titulaire authentifié.'
+    );
+    if (!authResult.ok) {
+      res.status(authResult.status).json({
         ok: false,
-        error: 'Authentification Firebase requise pour vérifier les passerelles.',
+        error: authResult.error,
       });
       return;
     }
@@ -1931,12 +2050,33 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (
+            base === 'index.html' ||
+            base === 'sw.js' ||
+            base === 'manifest.webmanifest' ||
+            base.endsWith('.webmanifest')
+          ) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            res.setHeader('Pragma', 'no-cache');
+            res.setHeader('Expires', '0');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api/')) {
         next();
         return;
       }
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

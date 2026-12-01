@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Check, FileText, Lock, Plus, Printer, Search, Trash2, X } from 'lucide-react';
+import { Check, FileText, Lock, Pencil, Plus, Printer, Search, Trash2, X } from 'lucide-react';
 import { useClinic } from '../context/ClinicContext';
 import { addDaysISO, formatDateFR, formatMAD, generateSafeId, todayISO } from '../lib/formatters';
-import { ActCategory, canAccessSection, PlanItemStatus, TreatmentPlan, TreatmentPlanItem } from '../types/dental';
+import { ActCategory, canAccessSection, CatalogAct, PlanItemStatus, TreatmentPlan, TreatmentPlanItem } from '../types/dental';
 import { AccessDeniedView } from './AccessDeniedView';
+import { ConfirmActionModal } from './ConfirmActionModal';
 
 type PlanStatus = TreatmentPlan['status'];
 
@@ -29,6 +30,7 @@ export const TreatmentPlansView: React.FC = () => {
   const {
     user,
     activeRole,
+    actualRole,
     staffProfile,
     staffList,
     patients,
@@ -37,6 +39,7 @@ export const TreatmentPlansView: React.FC = () => {
     invoices,
     permissions,
     saveRecord,
+    removeRecord,
     incrementCounter,
     setPrintableDoc,
     setActiveSection,
@@ -49,16 +52,40 @@ export const TreatmentPlansView: React.FC = () => {
   const [planSearch, setPlanSearch] = useState('');
   const [planStatusFilter, setPlanStatusFilter] = useState<string>('all');
   const [showNewPlanModal, setShowNewPlanModal] = useState(false);
+  const [editingPlan, setEditingPlan] = useState<TreatmentPlan | null>(null);
+  const [editingItem, setEditingItem] = useState<TreatmentPlanItem | null>(null);
   const [showNewActModal, setShowNewActModal] = useState(false);
+  const [editingCatalogAct, setEditingCatalogAct] = useState<CatalogAct | null>(null);
   const [catalogCategory, setCatalogCategory] = useState<string>('all');
   const [savingPlan, setSavingPlan] = useState(false);
+  const [savingItemEdit, setSavingItemEdit] = useState(false);
   const [savingAct, setSavingAct] = useState(false);
   const [busyPlanAction, setBusyPlanAction] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<
+    | { kind: 'lock-plan'; plan: TreatmentPlan }
+    | { kind: 'convert-plan'; plan: TreatmentPlan }
+    | { kind: 'delete-plan'; plan: TreatmentPlan }
+    | { kind: 'delete-item'; plan: TreatmentPlan; item: TreatmentPlanItem }
+    | { kind: 'delete-catalog-act'; act: CatalogAct }
+    | null
+  >(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
 
   const [planForm, setPlanForm] = useState({
     patientId: '',
+    practitionerId: '',
     title: 'Plan de traitement dentaire complet',
     isAlternative: false,
+  });
+
+  const [editItemForm, setEditItemForm] = useState({
+    phase: PHASES[0],
+    tooth: '',
+    actCode: '',
+    actName: '',
+    unitPrice: 0,
+    quantity: 1,
+    discount: 0,
   });
 
   const [newItemForm, setNewItemForm] = useState({
@@ -82,7 +109,7 @@ export const TreatmentPlansView: React.FC = () => {
   });
 
   useEffect(() => {
-    if (actsCatalog.length > 0 && !actsCatalog.some((a) => a.name === newItemForm.actName)) {
+    if (actsCatalog.length > 0 && !newItemForm.actName.trim()) {
       setNewItemForm((prev) => ({
         ...prev,
         actCode: actsCatalog[0].code,
@@ -130,9 +157,48 @@ export const TreatmentPlansView: React.FC = () => {
     [invoices, selectedPlan]
   );
 
-  const handleCreatePlan = async (e: React.FormEvent) => {
+  const openEditPlanModal = (plan: TreatmentPlan) => {
+    setEditingPlan(plan);
+    setPlanForm({
+      patientId: plan.patientId,
+      practitionerId: plan.practitionerId,
+      title: plan.title,
+      isAlternative: Boolean(plan.isAlternative),
+    });
+    setShowNewPlanModal(true);
+  };
+
+  const handleSavePlan = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || savingPlan) return;
+    if (editingPlan) {
+      setSavingPlan(true);
+      try {
+        const payload: Record<string, unknown> = {
+          title: (planForm.title.trim() || 'Plan de traitement dentaire').slice(0, 180),
+        };
+        if (actualRole === 'titulaire') {
+          const chosenPrac = staffList.find(
+            (s) => s.uid === planForm.practitionerId || s.id === planForm.practitionerId
+          );
+          payload.isAlternative = planForm.isAlternative;
+          if (chosenPrac) {
+            payload.practitionerId = chosenPrac.uid;
+            payload.practitionerName = chosenPrac.displayName.slice(0, 120);
+          }
+        }
+        await saveRecord('treatmentPlans', editingPlan.id, payload, false);
+        setEditingPlan(null);
+        setShowNewPlanModal(false);
+        showToast('Plan de traitement mis à jour.', 'success');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Erreur lors de la modification du plan.', 'error');
+      } finally {
+        setSavingPlan(false);
+      }
+      return;
+    }
+
     const pat = patients.find((p) => p.id === planForm.patientId) || patients[0];
     if (!pat) {
       showToast('Créez d\'abord un patient.', 'error');
@@ -248,17 +314,50 @@ export const TreatmentPlansView: React.FC = () => {
     }
   };
 
-  const handleRemoveItem = async (itemId: string) => {
-    if (!selectedPlan || selectedPlan.lockedVersion || !permissions.canCreatePlansAndQuotes || busyPlanAction) return;
+  const openEditItemModal = (item: TreatmentPlanItem) => {
+    setEditingItem(item);
+    setEditItemForm({
+      phase: item.phase,
+      tooth: item.tooth || '',
+      actCode: item.actCode || '',
+      actName: item.actName,
+      unitPrice: Number(item.unitPrice || 0),
+      quantity: Math.max(1, Number(item.quantity || 1)),
+      discount: Math.max(0, Number(item.discount || 0)),
+    });
+  };
+
+  const handleSaveItemEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedPlan || !editingItem || savingItemEdit) return;
+    if (selectedPlan.lockedVersion && actualRole !== 'titulaire') return;
+    const qty = Math.max(1, Number(editItemForm.quantity) || 1);
+    const price = Math.max(0, Number(editItemForm.unitPrice) || 0);
+    const discount = Math.max(0, Number(editItemForm.discount) || 0);
     const pat = patients.find((p) => p.id === selectedPlan.patientId);
     const rate = pat ? pat.coverageRate : 0;
-    const nextItems = selectedPlan.items.filter((it) => it.id !== itemId);
+
+    const nextItems = selectedPlan.items.map((it) =>
+      it.id === editingItem.id
+        ? {
+            ...it,
+            phase: editItemForm.phase,
+            tooth: editItemForm.tooth.trim().slice(0, 40),
+            actCode: editItemForm.actCode.trim().slice(0, 30),
+            actName: editItemForm.actName.trim().slice(0, 160) || it.actName,
+            unitPrice: price,
+            quantity: qty,
+            discount,
+          }
+        : it
+    );
     const totalAmount = nextItems.reduce(
       (s, i) => s + Math.max(0, i.unitPrice * i.quantity - i.discount),
       0
     );
     const insuranceEstimated = Math.round((totalAmount * rate) / 100);
-    setBusyPlanAction(true);
+
+    setSavingItemEdit(true);
     try {
       await saveRecord(
         'treatmentPlans',
@@ -266,11 +365,32 @@ export const TreatmentPlansView: React.FC = () => {
         { items: nextItems, totalAmount, insuranceEstimated },
         false
       );
+      setEditingItem(null);
+      showToast('Ligne du plan de traitement mise à jour.', 'success');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "Impossible de retirer l'acte du devis.", 'error');
+      showToast(err instanceof Error ? err.message : "Impossible de modifier l'acte.", 'error');
     } finally {
-      setBusyPlanAction(false);
+      setSavingItemEdit(false);
     }
+  };
+
+  const handleRemoveItem = async (plan: TreatmentPlan, itemId: string) => {
+    if ((plan.lockedVersion && actualRole !== 'titulaire') || !permissions.canCreatePlansAndQuotes) return;
+    const pat = patients.find((p) => p.id === plan.patientId);
+    const rate = pat ? pat.coverageRate : 0;
+    const nextItems = plan.items.filter((it) => it.id !== itemId);
+    const totalAmount = nextItems.reduce(
+      (s, i) => s + Math.max(0, i.unitPrice * i.quantity - i.discount),
+      0
+    );
+    const insuranceEstimated = Math.round((totalAmount * rate) / 100);
+    await saveRecord(
+      'treatmentPlans',
+      plan.id,
+      { items: nextItems, totalAmount, insuranceEstimated },
+      false
+    );
+    showToast('Acte retiré du devis.', 'info');
   };
 
   const handleUpdatePlanStatus = async (planId: string, nextStatus: PlanStatus) => {
@@ -409,7 +529,7 @@ export const TreatmentPlansView: React.FC = () => {
     });
   };
 
-  const handleCreateCatalogAct = async (e: React.FormEvent) => {
+  const handleSaveCatalogAct = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingAct) return;
     const code = actForm.code.trim().toUpperCase().slice(0, 30);
@@ -420,27 +540,55 @@ export const TreatmentPlansView: React.FC = () => {
     }
     setSavingAct(true);
     try {
-      await saveRecord(
-        'actsCatalog',
-        generateSafeId('act'),
-        {
-          code,
-          category: actForm.category,
-          name,
-          defaultDuration: Math.max(5, Math.min(480, Number(actForm.defaultDuration) || 30)),
-          minPrice: Math.max(0, Number(actForm.minPrice) || 0),
-          maxPrice: Math.max(0, Number(actForm.maxPrice) || 0),
-          defaultPrice: Math.max(0, Number(actForm.defaultPrice) || 0),
-          color: '#0284C7',
-        },
-        true
-      );
+      const payload = {
+        code,
+        category: actForm.category,
+        name,
+        defaultDuration: Math.max(5, Math.min(480, Number(actForm.defaultDuration) || 30)),
+        minPrice: Math.max(0, Number(actForm.minPrice) || 0),
+        maxPrice: Math.max(0, Number(actForm.maxPrice) || 0),
+        defaultPrice: Math.max(0, Number(actForm.defaultPrice) || 0),
+        color: editingCatalogAct?.color || '#0284C7',
+      };
+      if (editingCatalogAct) {
+        await saveRecord('actsCatalog', editingCatalogAct.id, payload, false);
+        showToast('Acte du catalogue mis à jour.', 'success');
+      } else {
+        await saveRecord('actsCatalog', generateSafeId('act'), payload, true);
+        showToast('Acte ajouté au catalogue du cabinet.', 'success');
+      }
+      setEditingCatalogAct(null);
       setShowNewActModal(false);
-      showToast('Acte ajouté au catalogue du cabinet.', 'success');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "Impossible d'ajouter l'acte au catalogue.", 'error');
+      showToast(err instanceof Error ? err.message : "Impossible d'enregistrer l'acte au catalogue.", 'error');
     } finally {
       setSavingAct(false);
+    }
+  };
+
+  const executePendingConfirm = async () => {
+    if (!pendingConfirm || confirmBusy) return;
+    setConfirmBusy(true);
+    try {
+      if (pendingConfirm.kind === 'lock-plan') {
+        await handleLockAndConsent(pendingConfirm.plan);
+      } else if (pendingConfirm.kind === 'convert-plan') {
+        await handleConvertPlanToInvoice(pendingConfirm.plan);
+      } else if (pendingConfirm.kind === 'delete-plan') {
+        await removeRecord('treatmentPlans', pendingConfirm.plan.id);
+        setSelectedPlanId(null);
+        showToast(`Devis ${pendingConfirm.plan.quoteNumber} supprimé.`, 'info');
+      } else if (pendingConfirm.kind === 'delete-item') {
+        await handleRemoveItem(pendingConfirm.plan, pendingConfirm.item.id);
+      } else if (pendingConfirm.kind === 'delete-catalog-act') {
+        await removeRecord('actsCatalog', pendingConfirm.act.id);
+        showToast(`Acte ${pendingConfirm.act.code} supprimé du catalogue.`, 'info');
+      }
+      setPendingConfirm(null);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Erreur lors de l'action demandée.", 'error');
+    } finally {
+      setConfirmBusy(false);
     }
   };
 
@@ -489,8 +637,10 @@ export const TreatmentPlansView: React.FC = () => {
                 showToast("Créez d'abord un dossier patient.", 'error');
                 return;
               }
+              setEditingPlan(null);
               setPlanForm({
                 patientId: patients[0]?.id || '',
+                practitionerId: patients[0]?.assignedPractitionerId || user?.uid || '',
                 title: 'Plan de traitement dentaire',
                 isAlternative: false,
               });
@@ -506,7 +656,19 @@ export const TreatmentPlansView: React.FC = () => {
         {tab === 'catalog' && permissions.canManageStaffAndSettings && (
           <button
             type="button"
-            onClick={() => setShowNewActModal(true)}
+            onClick={() => {
+              setEditingCatalogAct(null);
+              setActForm({
+                code: '',
+                category: 'Soins conservateurs',
+                name: '',
+                defaultDuration: 30,
+                minPrice: 300,
+                maxPrice: 700,
+                defaultPrice: 450,
+              });
+              setShowNewActModal(true);
+            }}
             className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-700"
           >
             <Plus className="h-3.5 w-3.5" />
@@ -670,11 +832,24 @@ export const TreatmentPlansView: React.FC = () => {
                       <span>Imprimer Devis</span>
                     </button>
 
+                    {permissions.canCreatePlansAndQuotes &&
+                      (!selectedPlan.lockedVersion || actualRole === 'titulaire') && (
+                        <button
+                          type="button"
+                          disabled={busyPlanAction}
+                          onClick={() => openEditPlanModal(selectedPlan)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                          <span>Modifier</span>
+                        </button>
+                      )}
+
                     {!selectedPlan.lockedVersion && permissions.canCreatePlansAndQuotes && (
                       <button
                         type="button"
                         disabled={busyPlanAction}
-                        onClick={() => handleLockAndConsent(selectedPlan)}
+                        onClick={() => setPendingConfirm({ kind: 'lock-plan', plan: selectedPlan })}
                         className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/60 px-3 py-2 text-xs font-medium text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-60"
                       >
                         <Check className="h-3.5 w-3.5" />
@@ -686,7 +861,13 @@ export const TreatmentPlansView: React.FC = () => {
                       <button
                         type="button"
                         disabled={busyPlanAction}
-                        onClick={() => handleConvertPlanToInvoice(selectedPlan)}
+                        onClick={() => {
+                          if (existingPlanInvoice) {
+                            void handleConvertPlanToInvoice(selectedPlan);
+                          } else {
+                            setPendingConfirm({ kind: 'convert-plan', plan: selectedPlan });
+                          }
+                        }}
                         className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-2 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-60"
                       >
                         <FileText className="h-3.5 w-3.5" />
@@ -697,6 +878,19 @@ export const TreatmentPlansView: React.FC = () => {
                             ? 'Conversion...'
                             : 'Convertir en Facture'}
                         </span>
+                      </button>
+                    )}
+
+                    {actualRole === 'titulaire' && (
+                      <button
+                        type="button"
+                        disabled={busyPlanAction}
+                        onClick={() => setPendingConfirm({ kind: 'delete-plan', plan: selectedPlan })}
+                        title="Supprimer ce devis"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 dark:border-red-800 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60 disabled:opacity-60"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>Supprimer</span>
                       </button>
                     )}
                   </div>
@@ -764,13 +958,22 @@ export const TreatmentPlansView: React.FC = () => {
                       value={newItemForm.unitPrice}
                       onChange={(e) => setNewItemForm({ ...newItemForm, unitPrice: Math.max(0, Number(e.target.value)) })}
                       title="Tarif unitaire MAD"
-                      placeholder="MAD"
-                      className="col-span-1 md:col-span-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 px-2 py-2 font-mono"
+                      placeholder="Tarif MAD"
+                      className="col-span-1 md:col-span-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 px-2 py-2 font-mono"
+                    />
+                    <input
+                      type="number"
+                      min={0}
+                      value={newItemForm.discount}
+                      onChange={(e) => setNewItemForm({ ...newItemForm, discount: Math.max(0, Number(e.target.value)) })}
+                      title="Remise MAD"
+                      placeholder="Remise"
+                      className="col-span-1 md:col-span-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 px-2 py-2 font-mono"
                     />
                     <button
                       type="submit"
                       disabled={busyPlanAction}
-                      className="col-span-1 md:col-span-1 rounded-lg bg-slate-900 dark:bg-sky-600 px-3 py-2 font-medium text-white hover:bg-slate-800 dark:hover:bg-sky-500 disabled:opacity-60"
+                      className="col-span-2 md:col-span-1 rounded-lg bg-slate-900 dark:bg-sky-600 px-3 py-2 font-medium text-white hover:bg-slate-800 dark:hover:bg-sky-500 disabled:opacity-60"
                     >
                       +
                     </button>
@@ -830,18 +1033,37 @@ export const TreatmentPlansView: React.FC = () => {
                                   ))}
                                 </select>
                                 <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums w-28 text-right">
-                                  {formatMAD(it.unitPrice * it.quantity - it.discount)}
+                                  {formatMAD(Math.max(0, it.unitPrice * it.quantity - it.discount))}
                                 </span>
-                                {!selectedPlan.lockedVersion && permissions.canCreatePlansAndQuotes && (
-                                  <button
-                                    type="button"
-                                    disabled={busyPlanAction}
-                                    onClick={() => handleRemoveItem(it.id)}
-                                    className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-50"
-                                  >
-                                    <Trash2 className="h-3.5 w-3.5" />
-                                  </button>
-                                )}
+                                {(!selectedPlan.lockedVersion || actualRole === 'titulaire') &&
+                                  permissions.canCreatePlansAndQuotes && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={busyPlanAction}
+                                        onClick={() => openEditItemModal(it)}
+                                        title="Modifier cet acte"
+                                        className="p-1 text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 disabled:opacity-50"
+                                      >
+                                        <Pencil className="h-3.5 w-3.5" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={busyPlanAction}
+                                        onClick={() =>
+                                          setPendingConfirm({
+                                            kind: 'delete-item',
+                                            plan: selectedPlan,
+                                            item: it,
+                                          })
+                                        }
+                                        title="Supprimer cet acte"
+                                        className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-50"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" />
+                                      </button>
+                                    </>
+                                  )}
                               </div>
                             </div>
                           ))}
@@ -911,6 +1133,9 @@ export const TreatmentPlansView: React.FC = () => {
                   <th className="px-3 py-2.5 font-medium text-right">Plancher</th>
                   <th className="px-3 py-2.5 font-medium text-right">Plafond</th>
                   <th className="px-3 py-2.5 font-medium text-right">Tarif Standard</th>
+                  {permissions.canManageStaffAndSettings && (
+                    <th className="px-3 py-2.5 font-medium text-right">Actions</th>
+                  )}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -929,6 +1154,39 @@ export const TreatmentPlansView: React.FC = () => {
                     <td className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
                       {formatMAD(a.defaultPrice)}
                     </td>
+                    {permissions.canManageStaffAndSettings && (
+                      <td className="px-3 py-2.5 text-right whitespace-nowrap space-x-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingCatalogAct(a);
+                            setActForm({
+                              code: a.code,
+                              category: a.category,
+                              name: a.name,
+                              defaultDuration: a.defaultDuration,
+                              minPrice: a.minPrice,
+                              maxPrice: a.maxPrice,
+                              defaultPrice: a.defaultPrice,
+                            });
+                            setShowNewActModal(true);
+                          }}
+                          title="Modifier cet acte du catalogue"
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        >
+                          <Pencil className="h-3 w-3" />
+                          <span>Modifier</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPendingConfirm({ kind: 'delete-catalog-act', act: a })}
+                          title="Supprimer cet acte du catalogue"
+                          className="inline-flex items-center gap-1 rounded-md border border-red-200 dark:border-red-800 px-2 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>
@@ -937,32 +1195,62 @@ export const TreatmentPlansView: React.FC = () => {
         </div>
       )}
 
-      {/* New Plan Modal */}
+      {/* New / Edit Plan Modal */}
       {showNewPlanModal && (
         <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-black/70 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
           <div className="my-auto w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
-              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">Nouveau Plan de Traitement / Devis</h3>
-              <button type="button" onClick={() => setShowNewPlanModal(false)}>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                {editingPlan
+                  ? `Modifier Devis ${editingPlan.quoteNumber}`
+                  : 'Nouveau Plan de Traitement / Devis'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingPlan(null);
+                  setShowNewPlanModal(false);
+                }}
+              >
                 <X className="h-4 w-4 text-slate-400" />
               </button>
             </div>
-            <form onSubmit={handleCreatePlan} className="mt-4 space-y-3 text-xs">
-              <div>
-                <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Patient</label>
-                <select
-                  required
-                  value={planForm.patientId}
-                  onChange={(e) => setPlanForm({ ...planForm, patientId: e.target.value })}
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
-                >
-                  {patients.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.fileNumber} — {p.firstName} {p.lastName}
-                    </option>
-                  ))}
-                </select>
-              </div>
+            <form onSubmit={handleSavePlan} className="mt-4 space-y-3 text-xs">
+              {!editingPlan && (
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Patient</label>
+                  <select
+                    required
+                    value={planForm.patientId}
+                    onChange={(e) => setPlanForm({ ...planForm, patientId: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                  >
+                    {patients.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.fileNumber} — {p.firstName} {p.lastName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {editingPlan && actualRole === 'titulaire' && (
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Praticien</label>
+                  <select
+                    value={planForm.practitionerId}
+                    onChange={(e) => setPlanForm({ ...planForm, practitionerId: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                  >
+                    {staffList
+                      .filter((s) => s.active && (s.role === 'titulaire' || s.role === 'collaborateur'))
+                      .map((s) => (
+                        <option key={s.uid} value={s.uid}>
+                          {s.displayName}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              )}
               <div>
                 <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Intitulé du plan</label>
                 <input
@@ -972,19 +1260,24 @@ export const TreatmentPlansView: React.FC = () => {
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
                 />
               </div>
-              <label className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-200">
-                <input
-                  type="checkbox"
-                  checked={planForm.isAlternative}
-                  onChange={(e) => setPlanForm({ ...planForm, isAlternative: e.target.checked })}
-                />
-                <span>Option de traitement alternative</span>
-              </label>
+              {(!editingPlan || actualRole === 'titulaire') && (
+                <label className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={planForm.isAlternative}
+                    onChange={(e) => setPlanForm({ ...planForm, isAlternative: e.target.checked })}
+                  />
+                  <span>Option de traitement alternative</span>
+                </label>
+              )}
               <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   disabled={savingPlan}
-                  onClick={() => setShowNewPlanModal(false)}
+                  onClick={() => {
+                    setEditingPlan(null);
+                    setShowNewPlanModal(false);
+                  }}
                   className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60"
                 >
                   Annuler
@@ -994,7 +1287,11 @@ export const TreatmentPlansView: React.FC = () => {
                   disabled={savingPlan}
                   className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
                 >
-                  {savingPlan ? 'Création...' : 'Créer le devis'}
+                  {savingPlan
+                    ? 'Enregistrement...'
+                    : editingPlan
+                    ? 'Enregistrer les modifications'
+                    : 'Créer le devis'}
                 </button>
               </div>
             </form>
@@ -1002,17 +1299,148 @@ export const TreatmentPlansView: React.FC = () => {
         </div>
       )}
 
-      {/* New Catalog Act Modal */}
+      {/* Edit Plan Item Modal */}
+      {editingItem && (
+        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-black/70 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
+          <div className="my-auto w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Modifier l&apos;acte du devis
+              </h3>
+              <button type="button" onClick={() => setEditingItem(null)}>
+                <X className="h-4 w-4 text-slate-400" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveItemEdit} className="mt-4 space-y-3 text-xs">
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Phase</label>
+                <select
+                  value={editItemForm.phase}
+                  onChange={(e) =>
+                    setEditItemForm({
+                      ...editItemForm,
+                      phase: e.target.value as TreatmentPlanItem['phase'],
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                >
+                  {PHASES.map((ph) => (
+                    <option key={ph} value={ph}>
+                      {ph}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Code</label>
+                  <input
+                    value={editItemForm.actCode}
+                    onChange={(e) => setEditItemForm({ ...editItemForm, actCode: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div className="col-span-2">
+                  <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Libellé de l&apos;acte</label>
+                  <input
+                    required
+                    value={editItemForm.actName}
+                    onChange={(e) => setEditItemForm({ ...editItemForm, actName: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-4 gap-2">
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Dent</label>
+                  <input
+                    value={editItemForm.tooth}
+                    onChange={(e) => setEditItemForm({ ...editItemForm, tooth: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Qté</label>
+                  <input
+                    type="number"
+                    min={1}
+                    required
+                    value={editItemForm.quantity}
+                    onChange={(e) =>
+                      setEditItemForm({ ...editItemForm, quantity: Math.max(1, Number(e.target.value) || 1) })
+                    }
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Tarif MAD</label>
+                  <input
+                    type="number"
+                    min={0}
+                    required
+                    value={editItemForm.unitPrice}
+                    onChange={(e) =>
+                      setEditItemForm({ ...editItemForm, unitPrice: Math.max(0, Number(e.target.value) || 0) })
+                    }
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Remise</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editItemForm.discount}
+                    onChange={(e) =>
+                      setEditItemForm({ ...editItemForm, discount: Math.max(0, Number(e.target.value) || 0) })
+                    }
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-2 font-mono"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={savingItemEdit}
+                  onClick={() => setEditingItem(null)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingItemEdit}
+                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                >
+                  {savingItemEdit ? 'Enregistrement...' : 'Enregistrer'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* New / Edit Catalog Act Modal */}
       {showNewActModal && (
         <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-black/70 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
           <div className="my-auto w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
-              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">Nouvel Acte au Catalogue</h3>
-              <button type="button" onClick={() => setShowNewActModal(false)}>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                {editingCatalogAct
+                  ? `Modifier l'acte ${editingCatalogAct.code}`
+                  : 'Nouvel Acte au Catalogue'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingCatalogAct(null);
+                  setShowNewActModal(false);
+                }}
+              >
                 <X className="h-4 w-4 text-slate-400" />
               </button>
             </div>
-            <form onSubmit={handleCreateCatalogAct} className="mt-4 space-y-3 text-xs">
+            <form onSubmit={handleSaveCatalogAct} className="mt-4 space-y-3 text-xs">
               <div className="grid grid-cols-2 gap-3">
                 <input
                   required
@@ -1050,34 +1478,46 @@ export const TreatmentPlansView: React.FC = () => {
                 onChange={(e) => setActForm({ ...actForm, name: e.target.value })}
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
               />
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-4 gap-2">
+                <input
+                  type="number"
+                  min={5}
+                  placeholder="Durée (min)"
+                  title="Durée par défaut (min)"
+                  value={actForm.defaultDuration}
+                  onChange={(e) => setActForm({ ...actForm, defaultDuration: Number(e.target.value) })}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-2 font-mono"
+                />
                 <input
                   type="number"
                   placeholder="Plancher MAD"
                   value={actForm.minPrice}
                   onChange={(e) => setActForm({ ...actForm, minPrice: Number(e.target.value) })}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-2 font-mono"
                 />
                 <input
                   type="number"
                   placeholder="Plafond MAD"
                   value={actForm.maxPrice}
                   onChange={(e) => setActForm({ ...actForm, maxPrice: Number(e.target.value) })}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-2 font-mono"
                 />
                 <input
                   type="number"
                   placeholder="Standard MAD"
                   value={actForm.defaultPrice}
                   onChange={(e) => setActForm({ ...actForm, defaultPrice: Number(e.target.value) })}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-2 font-mono"
                 />
               </div>
               <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   disabled={savingAct}
-                  onClick={() => setShowNewActModal(false)}
+                  onClick={() => {
+                    setEditingCatalogAct(null);
+                    setShowNewActModal(false);
+                  }}
                   className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60"
                 >
                   Annuler
@@ -1094,6 +1534,55 @@ export const TreatmentPlansView: React.FC = () => {
           </div>
         </div>
       )}
+
+      <ConfirmActionModal
+        open={Boolean(pendingConfirm)}
+        tone={
+          pendingConfirm?.kind === 'delete-plan' ||
+          pendingConfirm?.kind === 'delete-item' ||
+          pendingConfirm?.kind === 'delete-catalog-act'
+            ? 'danger'
+            : 'primary'
+        }
+        title={
+          pendingConfirm?.kind === 'lock-plan'
+            ? 'Valider et verrouiller ce devis ?'
+            : pendingConfirm?.kind === 'convert-plan'
+            ? 'Convertir ce devis en facture ?'
+            : pendingConfirm?.kind === 'delete-plan'
+            ? `Supprimer le devis ${pendingConfirm.plan.quoteNumber} ?`
+            : pendingConfirm?.kind === 'delete-item'
+            ? 'Supprimer cet acte du devis ?'
+            : pendingConfirm?.kind === 'delete-catalog-act'
+            ? `Supprimer l'acte ${pendingConfirm.act.code} du catalogue ?`
+            : 'Confirmer'
+        }
+        description={
+          pendingConfirm?.kind === 'lock-plan'
+            ? `Le devis ${pendingConfirm.plan.quoteNumber} (${pendingConfirm.plan.patientName}) sera marqué Accepté avec consentement signé et verrouillé.`
+            : pendingConfirm?.kind === 'convert-plan'
+            ? `Une facture officielle de ${formatMAD(pendingConfirm.plan.totalAmount)} sera générée pour ${pendingConfirm.plan.patientName}.`
+            : pendingConfirm?.kind === 'delete-plan'
+            ? `Le devis ${pendingConfirm.plan.quoteNumber} (${pendingConfirm.plan.patientName}) sera supprimé définitivement.`
+            : pendingConfirm?.kind === 'delete-item'
+            ? `L'acte « ${pendingConfirm.item.actName} » sera retiré du devis ${pendingConfirm.plan.quoteNumber}.`
+            : pendingConfirm?.kind === 'delete-catalog-act'
+            ? `L'acte « ${pendingConfirm.act.name} » sera retiré de la nomenclature du cabinet.`
+            : ''
+        }
+        confirmLabel={
+          pendingConfirm?.kind === 'delete-plan' ||
+          pendingConfirm?.kind === 'delete-item' ||
+          pendingConfirm?.kind === 'delete-catalog-act'
+            ? 'Supprimer définitivement'
+            : pendingConfirm?.kind === 'lock-plan'
+            ? 'Valider & Verrouiller'
+            : 'Confirmer la conversion'
+        }
+        busy={confirmBusy}
+        onCancel={() => setPendingConfirm(null)}
+        onConfirm={() => void executePendingConfirm()}
+      />
     </div>
   );
 };

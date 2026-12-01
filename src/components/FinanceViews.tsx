@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Ban,
+  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -8,14 +10,18 @@ import {
   Eye,
   MessageCircle,
   MessageSquare,
+  Pencil,
   Phone,
   Plus,
   Printer,
   Search,
   Send,
   Settings,
+  Trash2,
   X,
 } from 'lucide-react';
+import { doc, getDoc, serverTimestamp, updateDoc } from 'firebase/firestore';
+import { db } from '../lib/firebase';
 import { useClinic } from '../context/ClinicContext';
 import { addDaysISO, exportToCsv, formatDateFR, formatMAD, generateSafeId, todayISO } from '../lib/formatters';
 import {
@@ -26,8 +32,9 @@ import {
   resolveSmsReminderSettings,
   stripRecallAppointmentTag,
 } from '../lib/smsReminders';
-import { canAccessSection, ClaimStatus, Invoice, InvoiceStatus, Payment, PaymentMethod, Recall } from '../types/dental';
+import { canAccessSection, ClaimStatus, Invoice, InvoiceItem, InvoiceStatus, Payment, PaymentMethod, Recall } from '../types/dental';
 import { AccessDeniedView } from './AccessDeniedView';
+import { ConfirmActionModal } from './ConfirmActionModal';
 
 export const InvoicesView: React.FC = () => {
   const {
@@ -35,12 +42,14 @@ export const InvoicesView: React.FC = () => {
     staffProfile,
     staffList,
     activeRole,
+    actualRole,
     patients,
     actsCatalog,
     treatmentPlans,
     invoices,
     permissions,
     saveRecord,
+    removeRecord,
     incrementCounter,
     setPrintableDoc,
     openPatientFile,
@@ -52,6 +61,27 @@ export const InvoicesView: React.FC = () => {
   const [page, setPage] = useState(1);
   const [detailInvoice, setDetailInvoice] = useState<Invoice | null>(null);
   const [showNewInvModal, setShowNewInvModal] = useState(false);
+  const [editingInvoice, setEditingInvoice] = useState<Invoice | null>(null);
+  const [editInvForm, setEditInvForm] = useState<{
+    issueDate: string;
+    dueDate: string;
+    status: InvoiceStatus;
+    insuranceClaimStatus: ClaimStatus;
+    items: InvoiceItem[];
+  }>({
+    issueDate: todayISO(),
+    dueDate: todayISO(),
+    status: 'Émise',
+    insuranceClaimStatus: 'Aucune',
+    items: [],
+  });
+  const [savingEditInvoice, setSavingEditInvoice] = useState(false);
+  const [pendingInvConfirm, setPendingInvConfirm] = useState<
+    | { kind: 'cancel'; inv: Invoice }
+    | { kind: 'delete'; inv: Invoice }
+    | null
+  >(null);
+  const [confirmInvBusy, setConfirmInvBusy] = useState(false);
   const [payTarget, setPayTarget] = useState<Invoice | null>(null);
   const [savingInvoice, setSavingInvoice] = useState(false);
   const [savingPayment, setSavingPayment] = useState(false);
@@ -276,6 +306,100 @@ export const InvoicesView: React.FC = () => {
       showToast(err instanceof Error ? err.message : "Erreur lors de l'enregistrement du paiement.", 'error');
     } finally {
       setSavingPayment(false);
+    }
+  };
+
+  const openEditInvoiceModal = (inv: Invoice) => {
+    setEditingInvoice(inv);
+    setEditInvForm({
+      issueDate: inv.issueDate || todayISO(),
+      dueDate: inv.dueDate || addDaysISO(inv.issueDate || todayISO(), 15),
+      status: inv.status,
+      insuranceClaimStatus: inv.insuranceClaimStatus || 'Aucune',
+      items: (inv.items || []).map((it) => ({ ...it })),
+    });
+  };
+
+  const handleSaveEditInvoice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingInvoice || savingEditInvoice) return;
+    setSavingEditInvoice(true);
+    try {
+      if (actualRole === 'titulaire') {
+        const cleanedItems = editInvForm.items.map((it) => {
+          const qty = Math.max(1, Number(it.quantity) || 1);
+          const unitPrice = Math.max(0, Number(it.unitPrice) || 0);
+          return {
+            actCode: (it.actCode || '').trim().slice(0, 30),
+            actName: (it.actName || 'Acte').trim().slice(0, 150),
+            tooth: (it.tooth || '').trim().slice(0, 20),
+            quantity: qty,
+            unitPrice,
+            total: qty * unitPrice,
+          };
+        });
+        const pat = patients.find((p) => p.id === editingInvoice.patientId);
+        const totalAmount =
+          cleanedItems.length > 0
+            ? cleanedItems.reduce((s, it) => s + it.total, 0)
+            : Number(editingInvoice.totalAmount || 0);
+        const insuranceShare = pat
+          ? Math.round((totalAmount * (pat.coverageRate || 0)) / 100)
+          : Math.min(totalAmount, Number(editingInvoice.insuranceShare || 0));
+        const patientShare = Math.max(0, totalAmount - insuranceShare);
+
+        await saveRecord(
+          'invoices',
+          editingInvoice.id,
+          {
+            issueDate: editInvForm.issueDate,
+            dueDate: editInvForm.dueDate,
+            status: editInvForm.status,
+            insuranceClaimStatus: editInvForm.insuranceClaimStatus,
+            items: cleanedItems,
+            totalAmount,
+            insuranceShare,
+            patientShare,
+          },
+          false
+        );
+      } else {
+        await saveRecord(
+          'invoices',
+          editingInvoice.id,
+          {
+            dueDate: editInvForm.dueDate,
+            insuranceClaimStatus: editInvForm.insuranceClaimStatus,
+          },
+          false
+        );
+      }
+      setEditingInvoice(null);
+      showToast(`Facture ${editingInvoice.invoiceNumber} mise à jour.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erreur lors de la modification de la facture.', 'error');
+    } finally {
+      setSavingEditInvoice(false);
+    }
+  };
+
+  const executePendingInvConfirm = async () => {
+    if (!pendingInvConfirm || confirmInvBusy) return;
+    setConfirmInvBusy(true);
+    try {
+      if (pendingInvConfirm.kind === 'cancel') {
+        await saveRecord('invoices', pendingInvConfirm.inv.id, { status: 'Annulée' }, false);
+        showToast(`Facture ${pendingInvConfirm.inv.invoiceNumber} annulée.`, 'info');
+      } else if (pendingInvConfirm.kind === 'delete') {
+        await removeRecord('invoices', pendingInvConfirm.inv.id);
+        setDetailInvoice(null);
+        showToast(`Facture ${pendingInvConfirm.inv.invoiceNumber} supprimée.`, 'info');
+      }
+      setPendingInvConfirm(null);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Impossible d'exécuter cette action sur la facture.", 'error');
+    } finally {
+      setConfirmInvBusy(false);
     }
   };
 
@@ -510,7 +634,7 @@ export const InvoicesView: React.FC = () => {
                           {inv.status}
                         </span>
                       </td>
-                      <td className="px-3 py-3 text-right space-x-1.5 whitespace-nowrap">
+                      <td className="px-3 py-3 text-right space-x-1 whitespace-nowrap">
                         <button
                           type="button"
                           onClick={() => setDetailInvoice(inv)}
@@ -520,6 +644,18 @@ export const InvoicesView: React.FC = () => {
                           <Eye className="h-3 w-3" />
                           <span>Détails</span>
                         </button>
+                        {permissions.canCreateInvoicesAndPayments &&
+                          (actualRole === 'titulaire' || inv.status !== 'Annulée') && (
+                            <button
+                              type="button"
+                              onClick={() => openEditInvoiceModal(inv)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+                              title="Modifier cette facture"
+                            >
+                              <Pencil className="h-3 w-3" />
+                              <span>Modifier</span>
+                            </button>
+                          )}
                         {permissions.canCreateInvoicesAndPayments && remaining > 0 && inv.status !== 'Annulée' && (
                           <button
                             type="button"
@@ -550,6 +686,26 @@ export const InvoicesView: React.FC = () => {
                           <Printer className="h-3 w-3" />
                           <span>Imprimer</span>
                         </button>
+                        {actualRole === 'titulaire' && inv.status !== 'Annulée' && (
+                          <button
+                            type="button"
+                            onClick={() => setPendingInvConfirm({ kind: 'cancel', inv })}
+                            title="Annuler cette facture"
+                            className="inline-flex items-center gap-1 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/60 px-2 py-1 text-[11px] font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-100"
+                          >
+                            <Ban className="h-3 w-3" />
+                          </button>
+                        )}
+                        {actualRole === 'titulaire' && (
+                          <button
+                            type="button"
+                            onClick={() => setPendingInvConfirm({ kind: 'delete', inv })}
+                            title="Supprimer définitivement cette facture"
+                            className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-800 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
                       </td>
                     </tr>
                   );
@@ -813,31 +969,31 @@ export const InvoicesView: React.FC = () => {
               </div>
 
               {payForm.method === 'Chèque' && (
-                <div className="grid grid-cols-3 gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-200 dark:border-slate-700">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-200 dark:border-slate-700">
                   <input
                     required
                     placeholder="N° Chèque"
                     value={payForm.chequeNumber}
                     onChange={(e) => setPayForm({ ...payForm, chequeNumber: e.target.value })}
-                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 px-2.5 py-1.5 font-mono"
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 px-2.5 py-1.5 font-mono"
                   />
                   <input
                     required
                     placeholder="Banque"
                     value={payForm.bankName}
                     onChange={(e) => setPayForm({ ...payForm, bankName: e.target.value })}
-                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 px-2.5 py-1.5"
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 px-2.5 py-1.5"
                   />
                   <input
                     type="date"
                     value={payForm.chequeDepositDate}
                     onChange={(e) => setPayForm({ ...payForm, chequeDepositDate: e.target.value })}
-                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-1.5 font-mono"
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-1.5 font-mono"
                   />
                 </div>
               )}
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <select
                   value={payForm.payerType}
                   onChange={(e) => {
@@ -887,23 +1043,266 @@ export const InvoicesView: React.FC = () => {
                   disabled={savingPayment}
                   className="rounded-lg bg-emerald-600 px-4 py-2 font-medium text-white hover:bg-emerald-700 disabled:opacity-60"
                 >
-                  {savingPayment ? 'Validation...' : "Valider l'encaissement"}
+                  {savingPayment ? 'Validation...' : "Confirmer l'encaissement"}
                 </button>
               </div>
             </form>
           </div>
         </div>
       )}
+
+      {/* Edit Invoice Modal */}
+      {editingInvoice && (
+        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
+          <div className="my-auto w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Modifier Facture {editingInvoice.invoiceNumber}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingInvoice(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4 text-slate-400" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveEditInvoice} className="mt-4 space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {actualRole === 'titulaire' && (
+                  <div className="min-w-0">
+                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Date d&apos;émission</label>
+                    <input
+                      type="date"
+                      value={editInvForm.issueDate}
+                      onChange={(e) => setEditInvForm({ ...editInvForm, issueDate: e.target.value })}
+                      className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+                    />
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Date d&apos;échéance</label>
+                  <input
+                    type="date"
+                    value={editInvForm.dueDate}
+                    onChange={(e) => setEditInvForm({ ...editInvForm, dueDate: e.target.value })}
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                {actualRole === 'titulaire' && (
+                  <div>
+                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Statut facture</label>
+                    <select
+                      value={editInvForm.status}
+                      onChange={(e) =>
+                        setEditInvForm({ ...editInvForm, status: e.target.value as InvoiceStatus })
+                      }
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                    >
+                      {(['Émise', 'Partiellement payée', 'Payée', 'En retard', 'Annulée'] as InvoiceStatus[]).map(
+                        (s) => (
+                          <option key={s} value={s}>
+                            {s}
+                          </option>
+                        )
+                      )}
+                    </select>
+                  </div>
+                )}
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Statut mutuelle</label>
+                  <select
+                    value={editInvForm.insuranceClaimStatus}
+                    onChange={(e) =>
+                      setEditInvForm({
+                        ...editInvForm,
+                        insuranceClaimStatus: e.target.value as ClaimStatus,
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                  >
+                    {(['Aucune', 'Dossier déposé', 'En attente remboursement', 'Remboursée'] as ClaimStatus[]).map(
+                      (st) => (
+                        <option key={st} value={st}>
+                          {st}
+                        </option>
+                      )
+                    )}
+                  </select>
+                </div>
+              </div>
+
+              {actualRole === 'titulaire' && (
+                <div className="space-y-2 border-t border-slate-100 dark:border-slate-800 pt-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">Lignes de facturation</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditInvForm((prev) => ({
+                          ...prev,
+                          items: [
+                            ...prev.items,
+                            { actCode: 'C01', actName: 'Consultation', tooth: '', quantity: 1, unitPrice: 300, total: 300 },
+                          ],
+                        }))
+                      }
+                      className="inline-flex items-center gap-1 rounded border border-sky-200 dark:border-sky-800 px-2 py-1 text-[11px] font-medium text-sky-700 dark:text-sky-300 hover:bg-sky-50"
+                    >
+                      <Plus className="h-3 w-3" />
+                      <span>Ligne</span>
+                    </button>
+                  </div>
+                  <div className="space-y-2 max-h-52 overflow-y-auto pr-1">
+                    {editInvForm.items.map((it, idx) => (
+                      <div key={idx} className="grid grid-cols-12 gap-1.5 items-center">
+                        <input
+                          value={it.actName}
+                          onChange={(e) => {
+                            const next = [...editInvForm.items];
+                            next[idx] = { ...next[idx], actName: e.target.value };
+                            setEditInvForm({ ...editInvForm, items: next });
+                          }}
+                          placeholder="Acte"
+                          className="col-span-5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1.5"
+                        />
+                        <input
+                          value={it.tooth}
+                          onChange={(e) => {
+                            const next = [...editInvForm.items];
+                            next[idx] = { ...next[idx], tooth: e.target.value };
+                            setEditInvForm({ ...editInvForm, items: next });
+                          }}
+                          placeholder="Dent"
+                          className="col-span-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1.5 font-mono"
+                        />
+                        <input
+                          type="number"
+                          min={1}
+                          value={it.quantity}
+                          onChange={(e) => {
+                            const qty = Math.max(1, Number(e.target.value) || 1);
+                            const next = [...editInvForm.items];
+                            next[idx] = { ...next[idx], quantity: qty, total: qty * next[idx].unitPrice };
+                            setEditInvForm({ ...editInvForm, items: next });
+                          }}
+                          className="col-span-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1.5 font-mono"
+                        />
+                        <input
+                          type="number"
+                          min={0}
+                          value={it.unitPrice}
+                          onChange={(e) => {
+                            const price = Math.max(0, Number(e.target.value) || 0);
+                            const next = [...editInvForm.items];
+                            next[idx] = { ...next[idx], unitPrice: price, total: price * next[idx].quantity };
+                            setEditInvForm({ ...editInvForm, items: next });
+                          }}
+                          className="col-span-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1.5 font-mono"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditInvForm({
+                              ...editInvForm,
+                              items: editInvForm.items.filter((_, i) => i !== idx),
+                            })
+                          }
+                          className="col-span-1 flex justify-center text-slate-400 hover:text-red-600"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={savingEditInvoice}
+                  onClick={() => setEditingInvoice(null)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingEditInvoice}
+                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                >
+                  {savingEditInvoice ? 'Enregistrement...' : 'Enregistrer les modifications'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <ConfirmActionModal
+        open={Boolean(pendingInvConfirm)}
+        tone={pendingInvConfirm?.kind === 'delete' ? 'danger' : 'warning'}
+        title={
+          pendingInvConfirm?.kind === 'cancel'
+            ? `Annuler la facture ${pendingInvConfirm.inv.invoiceNumber} ?`
+            : pendingInvConfirm?.kind === 'delete'
+            ? `Supprimer la facture ${pendingInvConfirm.inv.invoiceNumber} ?`
+            : 'Confirmer'
+        }
+        description={
+          pendingInvConfirm?.kind === 'cancel'
+            ? `La facture ${pendingInvConfirm.inv.invoiceNumber} (${pendingInvConfirm.inv.patientName}) passera au statut Annulée.`
+            : pendingInvConfirm?.kind === 'delete'
+            ? `La facture ${pendingInvConfirm.inv.invoiceNumber} (${pendingInvConfirm.inv.patientName}, ${formatMAD(pendingInvConfirm.inv.totalAmount)}) sera supprimée définitivement.`
+            : ''
+        }
+        confirmLabel={
+          pendingInvConfirm?.kind === 'delete' ? 'Supprimer définitivement' : 'Confirmer l’annulation'
+        }
+        busy={confirmInvBusy}
+        onCancel={() => setPendingInvConfirm(null)}
+        onConfirm={() => void executePendingInvConfirm()}
+      />
     </div>
   );
 };
 
 export const PaymentsView: React.FC = () => {
-  const { activeRole, payments, patients, invoices, staffList, clinicSettings, setPrintableDoc, openPatientFile } = useClinic();
+  const {
+    activeRole,
+    actualRole,
+    payments,
+    patients,
+    invoices,
+    treatmentPlans,
+    staffList,
+    clinicSettings,
+    saveRecord,
+    removeRecord,
+    setPrintableDoc,
+    openPatientFile,
+    showToast,
+  } = useClinic();
   const [methodFilter, setMethodFilter] = useState('all');
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
   const [detailPayment, setDetailPayment] = useState<Payment | null>(null);
+  const [editingPayment, setEditingPayment] = useState<Payment | null>(null);
+  const [editPayForm, setEditPayForm] = useState({
+    date: todayISO(),
+    method: 'Espèces' as PaymentMethod,
+    chequeNumber: '',
+    bankName: '',
+    chequeDepositDate: '',
+    notes: '',
+  });
+  const [savingEditPayment, setSavingEditPayment] = useState(false);
+  const [confirmDeletePayment, setConfirmDeletePayment] = useState<Payment | null>(null);
+  const [deletingPayment, setDeletingPayment] = useState(false);
   const PAGE_SIZE = 50;
 
   const filtered = useMemo(() => {
@@ -948,6 +1347,122 @@ export const PaymentsView: React.FC = () => {
     () => filtered.reduce((s, p) => s + Number(p.amount || 0), 0),
     [filtered]
   );
+
+  const openEditPaymentModal = (pay: Payment) => {
+    setEditingPayment(pay);
+    setEditPayForm({
+      date: pay.date || todayISO(),
+      method: pay.method || 'Espèces',
+      chequeNumber: pay.chequeNumber || '',
+      bankName: pay.bankName || '',
+      chequeDepositDate: pay.chequeDepositDate || '',
+      notes: pay.notes || '',
+    });
+  };
+
+  const handleSaveEditPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingPayment || actualRole !== 'titulaire' || savingEditPayment) return;
+    setSavingEditPayment(true);
+    try {
+      await saveRecord(
+        'payments',
+        editingPayment.id,
+        {
+          date: editPayForm.date,
+          method: editPayForm.method,
+          chequeNumber: editPayForm.method === 'Chèque' ? editPayForm.chequeNumber.trim().slice(0, 60) : '',
+          bankName: editPayForm.method === 'Chèque' ? editPayForm.bankName.trim().slice(0, 80) : '',
+          chequeDepositDate: editPayForm.method === 'Chèque' ? editPayForm.chequeDepositDate : '',
+          notes: editPayForm.notes.trim().slice(0, 250),
+        },
+        false
+      );
+      setEditingPayment(null);
+      showToast(`Encaissement ${editingPayment.receiptNumber} mis à jour.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erreur lors de la modification du paiement.', 'error');
+    } finally {
+      setSavingEditPayment(false);
+    }
+  };
+
+  const handleDeletePayment = async (pay: Payment) => {
+    if (actualRole !== 'titulaire' || deletingPayment) return;
+    setDeletingPayment(true);
+    try {
+      await removeRecord('payments', pay.id);
+
+      // Resynchroniser la facture liée le cas échéant
+      if (pay.invoiceId) {
+        const linkedInv = invoices.find((inv) => inv.id === pay.invoiceId);
+        if (linkedInv) {
+          const amt = Number(pay.amount || 0);
+          const nextPaid =
+            pay.payerType === 'Mutuelle'
+              ? Number(linkedInv.paidAmount || 0)
+              : Math.max(0, Number(linkedInv.paidAmount || 0) - amt);
+          const nextInsPaid =
+            pay.payerType === 'Mutuelle'
+              ? Math.max(0, Number(linkedInv.insurancePaidAmount || 0) - amt)
+              : Number(linkedInv.insurancePaidAmount || 0);
+          const totalPaidOverall = nextPaid + nextInsPaid;
+          const nextStatus: InvoiceStatus =
+            linkedInv.status === 'Annulée'
+              ? 'Annulée'
+              : totalPaidOverall >= Number(linkedInv.totalAmount || 0) - 0.01
+              ? 'Payée'
+              : totalPaidOverall > 0.01
+              ? 'Partiellement payée'
+              : 'Émise';
+          await saveRecord(
+            'invoices',
+            linkedInv.id,
+            {
+              paidAmount: nextPaid,
+              insurancePaidAmount: nextInsPaid,
+              status: nextStatus,
+            },
+            false
+          );
+          if (linkedInv.planId && nextStatus !== 'Payée') {
+            const linkedPlan = treatmentPlans.find((pl) => pl.id === linkedInv.planId);
+            if (linkedPlan && linkedPlan.status === 'Terminé') {
+              await saveRecord('treatmentPlans', linkedPlan.id, { status: 'En cours' }, false);
+            }
+          }
+        }
+      }
+
+      // Resynchroniser l'acte clinique lié s'il existe dans patients/{patientId}/clinicalNotes/{actIdRef}
+      if (pay.patientId && pay.actIdRef) {
+        try {
+          const noteRef = doc(db, 'patients', pay.patientId, 'clinicalNotes', pay.actIdRef);
+          const noteSnap = await getDoc(noteRef);
+          if (noteSnap.exists()) {
+            const noteData = noteSnap.data() as { paidAmount?: number; status?: string };
+            const currentPaid = Number(noteData.paidAmount || 0);
+            const nextNotePaid = Math.max(0, currentPaid - Number(pay.amount || 0));
+            await updateDoc(noteRef, {
+              paidAmount: nextNotePaid,
+              status: nextNotePaid <= 0 && noteData.status === 'Fini' ? 'En cours' : noteData.status || 'En cours',
+              updatedAt: serverTimestamp(),
+            });
+          }
+        } catch {
+          // Ignore si actIdRef ne correspond pas à un document Firestore
+        }
+      }
+
+      setConfirmDeletePayment(null);
+      setDetailPayment(null);
+      showToast(`Encaissement ${pay.receiptNumber} supprimé et soldes recalculés.`, 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erreur lors de la suppression du paiement.', 'error');
+    } finally {
+      setDeletingPayment(false);
+    }
+  };
 
   const printReceipt = (pay: Payment) => {
     const pat = patients.find((p) => p.id === pay.patientId);
@@ -1161,7 +1676,7 @@ export const PaymentsView: React.FC = () => {
                     <td className="px-3 py-2.5 font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
                       {p.actIdRef || p.receiptNumber}
                     </td>
-                    <td className="px-3 py-2.5 text-right space-x-1.5 whitespace-nowrap">
+                    <td className="px-3 py-2.5 text-right space-x-1 whitespace-nowrap">
                       <button
                         type="button"
                         onClick={() => setDetailPayment(p)}
@@ -1171,6 +1686,17 @@ export const PaymentsView: React.FC = () => {
                         <Eye className="h-3 w-3" />
                         <span>Détails</span>
                       </button>
+                      {actualRole === 'titulaire' && (
+                        <button
+                          type="button"
+                          onClick={() => openEditPaymentModal(p)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+                          title="Modifier cet encaissement"
+                        >
+                          <Pencil className="h-3 w-3" />
+                          <span>Modifier</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => printReceipt(p)}
@@ -1179,6 +1705,16 @@ export const PaymentsView: React.FC = () => {
                         <Printer className="h-3 w-3" />
                         <span>Reçu</span>
                       </button>
+                      {actualRole === 'titulaire' && (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeletePayment(p)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-800 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60"
+                          title="Supprimer cet encaissement"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))
@@ -1300,6 +1836,124 @@ export const PaymentsView: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Edit Payment Modal (Titulaire) */}
+      {editingPayment && (
+        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
+          <div className="my-auto w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Modifier Encaissement {editingPayment.receiptNumber}
+              </h3>
+              <button type="button" onClick={() => setEditingPayment(null)} className="rounded-lg p-1 text-slate-400">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveEditPayment} className="mt-4 space-y-3 text-xs">
+              <div className="rounded-lg bg-slate-50 dark:bg-slate-800/60 px-3 py-2 flex justify-between">
+                <span className="text-slate-500">Patient : <strong>{editingPayment.patientName}</strong></span>
+                <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">
+                  {formatMAD(editingPayment.amount)}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="min-w-0">
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Date</label>
+                  <input
+                    type="date"
+                    required
+                    value={editPayForm.date}
+                    onChange={(e) => setEditPayForm({ ...editPayForm, date: e.target.value })}
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div className="min-w-0">
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Mode</label>
+                  <select
+                    value={editPayForm.method}
+                    onChange={(e) => setEditPayForm({ ...editPayForm, method: e.target.value as PaymentMethod })}
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2"
+                  >
+                    <option value="Espèces">Espèces</option>
+                    <option value="Carte bancaire">Carte bancaire</option>
+                    <option value="Virement">Virement</option>
+                    <option value="Chèque">Chèque</option>
+                    <option value="Solde Portefeuille">Solde Portefeuille</option>
+                  </select>
+                </div>
+              </div>
+              {editPayForm.method === 'Chèque' && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <input
+                    placeholder="N° Chèque"
+                    value={editPayForm.chequeNumber}
+                    onChange={(e) => setEditPayForm({ ...editPayForm, chequeNumber: e.target.value })}
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 font-mono"
+                  />
+                  <input
+                    placeholder="Banque"
+                    value={editPayForm.bankName}
+                    onChange={(e) => setEditPayForm({ ...editPayForm, bankName: e.target.value })}
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5"
+                  />
+                  <input
+                    type="date"
+                    value={editPayForm.chequeDepositDate}
+                    onChange={(e) => setEditPayForm({ ...editPayForm, chequeDepositDate: e.target.value })}
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+              )}
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Notes</label>
+                <input
+                  value={editPayForm.notes}
+                  onChange={(e) => setEditPayForm({ ...editPayForm, notes: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={savingEditPayment}
+                  onClick={() => setEditingPayment(null)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 font-medium text-slate-700 dark:text-slate-200"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingEditPayment}
+                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                >
+                  {savingEditPayment ? 'Enregistrement...' : 'Enregistrer'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <ConfirmActionModal
+        open={Boolean(confirmDeletePayment)}
+        tone="danger"
+        title={
+          confirmDeletePayment
+            ? `Supprimer l'encaissement ${confirmDeletePayment.receiptNumber} ?`
+            : 'Supprimer ?'
+        }
+        description={
+          confirmDeletePayment
+            ? `L'encaissement de ${formatMAD(confirmDeletePayment.amount)} pour ${confirmDeletePayment.patientName} sera supprimé définitivement et les soldes facture / acte liés seront recalculés.`
+            : ''
+        }
+        confirmLabel="Supprimer définitivement"
+        busy={deletingPayment}
+        onCancel={() => setConfirmDeletePayment(null)}
+        onConfirm={() => {
+          if (confirmDeletePayment) void handleDeletePayment(confirmDeletePayment);
+        }}
+      />
     </div>
   );
 };
@@ -1308,6 +1962,7 @@ export const InsuranceARView: React.FC = () => {
   const { activeRole, invoices, treatmentPlans, saveRecord, openPatientFile, showToast, permissions } = useClinic();
   const [page, setPage] = useState(1);
   const [busyClaimId, setBusyClaimId] = useState<string | null>(null);
+  const [confirmRefundInv, setConfirmRefundInv] = useState<Invoice | null>(null);
   const PAGE_SIZE = 50;
 
   const claims = useMemo(
@@ -1439,16 +2094,30 @@ export const InsuranceARView: React.FC = () => {
                       {formatMAD(c.insurancePaidAmount || 0)}
                     </td>
                     <td className="px-4 py-3">
-                      <select
-                        disabled={!permissions.canCreateInvoicesAndPayments || busyClaimId === c.id}
-                        value={c.insuranceClaimStatus || 'Dossier déposé'}
-                        onChange={(e) => void updateClaimStatus(c, e.target.value as ClaimStatus)}
-                        className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-1 text-xs disabled:opacity-60"
-                      >
-                        <option value="Dossier déposé">Dossier déposé</option>
-                        <option value="En attente remboursement">En attente remboursement</option>
-                        <option value="Remboursée">Remboursée</option>
-                      </select>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <select
+                          disabled={!permissions.canCreateInvoicesAndPayments || busyClaimId === c.id}
+                          value={c.insuranceClaimStatus || 'Dossier déposé'}
+                          onChange={(e) => void updateClaimStatus(c, e.target.value as ClaimStatus)}
+                          className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-1 text-xs disabled:opacity-60"
+                        >
+                          <option value="Dossier déposé">Dossier déposé</option>
+                          <option value="En attente remboursement">En attente remboursement</option>
+                          <option value="Remboursée">Remboursée</option>
+                        </select>
+                        {permissions.canCreateInvoicesAndPayments &&
+                          c.insuranceClaimStatus !== 'Remboursée' && (
+                            <button
+                              type="button"
+                              disabled={busyClaimId === c.id}
+                              onClick={() => setConfirmRefundInv(c)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-60"
+                            >
+                              <Check className="h-3 w-3" />
+                              <span>Confirmer remboursement</span>
+                            </button>
+                          )}
+                      </div>
                     </td>
                   </tr>
                 ))
@@ -1488,6 +2157,30 @@ export const InsuranceARView: React.FC = () => {
           </div>
         )}
       </div>
+
+      <ConfirmActionModal
+        open={Boolean(confirmRefundInv)}
+        tone="primary"
+        title={
+          confirmRefundInv
+            ? `Confirmer le remboursement mutuelle (${confirmRefundInv.invoiceNumber}) ?`
+            : 'Confirmer'
+        }
+        description={
+          confirmRefundInv
+            ? `Confirmez-vous la réception de ${formatMAD(confirmRefundInv.insuranceShare)} (${confirmRefundInv.insuranceType || 'Mutuelle'}) pour ${confirmRefundInv.patientName} ?`
+            : ''
+        }
+        confirmLabel="Confirmer le remboursement"
+        busy={Boolean(confirmRefundInv && busyClaimId === confirmRefundInv.id)}
+        onCancel={() => setConfirmRefundInv(null)}
+        onConfirm={() => {
+          if (!confirmRefundInv) return;
+          const target = confirmRefundInv;
+          setConfirmRefundInv(null);
+          void updateClaimStatus(target, 'Remboursée');
+        }}
+      />
     </div>
   );
 };
@@ -1496,12 +2189,14 @@ export const RecallsView: React.FC = () => {
   const {
     user,
     activeRole,
+    actualRole,
     patients,
     appointments,
     recalls,
     clinicSettings,
     permissions,
     saveRecord,
+    removeRecord,
     openPatientFile,
     setActiveSection,
     gatewayCapabilities,
@@ -1519,6 +2214,14 @@ export const RecallsView: React.FC = () => {
   const [batchRunning, setBatchRunning] = useState(false);
   const [savingRecall, setSavingRecall] = useState(false);
   const [busyRecallId, setBusyRecallId] = useState<string | null>(null);
+  const [editingRecall, setEditingRecall] = useState<Recall | null>(null);
+  const [pendingRecallConfirm, setPendingRecallConfirm] = useState<
+    | { kind: 'confirm-apt'; aptId: string; patientName: string }
+    | { kind: 'confirm-rdv-pris'; recall: Recall }
+    | { kind: 'delete-recall'; recall: Recall }
+    | null
+  >(null);
+  const [confirmRecallBusy, setConfirmRecallBusy] = useState(false);
 
   const [showModal, setShowModal] = useState(false);
   const [form, setForm] = useState({
@@ -1526,6 +2229,7 @@ export const RecallsView: React.FC = () => {
     reason: 'Contrôle semestriel & Détartrage',
     dueDate: todayISO(),
     channel: 'SMS' as 'WhatsApp' | 'SMS' | 'Appel',
+    status: 'À faire' as Recall['status'],
     notes: '',
   });
 
@@ -1627,9 +2331,35 @@ export const RecallsView: React.FC = () => {
     }
   };
 
-  const handleCreateRecall = async (e: React.FormEvent) => {
+  const handleSaveRecall = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || !canManageRecalls || savingRecall) return;
+    if (editingRecall) {
+      setSavingRecall(true);
+      try {
+        await saveRecord(
+          'recalls',
+          editingRecall.id,
+          {
+            reason: form.reason.trim().slice(0, 160) || editingRecall.reason,
+            dueDate: form.dueDate,
+            channel: form.channel,
+            status: form.status,
+            notes: form.notes.trim().slice(0, 290),
+          },
+          false
+        );
+        setEditingRecall(null);
+        setShowModal(false);
+        showToast('Rappel mis à jour.', 'success');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Erreur lors de la mise à jour du rappel.', 'error');
+      } finally {
+        setSavingRecall(false);
+      }
+      return;
+    }
+
     const pat = patients.find((p) => p.id === form.patientId) || patients[0];
     if (!pat) {
       showToast("Créez d'abord un dossier patient.", 'error');
@@ -1661,6 +2391,7 @@ export const RecallsView: React.FC = () => {
         reason: 'Contrôle semestriel & Détartrage',
         dueDate: todayISO(),
         channel: form.channel,
+        status: 'À faire',
         notes: '',
       });
       showToast(`Rappel ${form.channel} programmé.`, 'success');
@@ -1668,6 +2399,28 @@ export const RecallsView: React.FC = () => {
       showToast(err instanceof Error ? err.message : 'Erreur lors de la création du rappel.', 'error');
     } finally {
       setSavingRecall(false);
+    }
+  };
+
+  const executePendingRecallConfirm = async () => {
+    if (!pendingRecallConfirm || confirmRecallBusy) return;
+    setConfirmRecallBusy(true);
+    try {
+      if (pendingRecallConfirm.kind === 'confirm-apt') {
+        await saveRecord('appointments', pendingRecallConfirm.aptId, { status: 'Confirmé' }, false);
+        showToast(`RDV confirmé pour ${pendingRecallConfirm.patientName}.`, 'success');
+      } else if (pendingRecallConfirm.kind === 'confirm-rdv-pris') {
+        await saveRecord('recalls', pendingRecallConfirm.recall.id, { status: 'RDV pris' }, false);
+        showToast(`Relance marquée « RDV pris » pour ${pendingRecallConfirm.recall.patientName}.`, 'success');
+      } else if (pendingRecallConfirm.kind === 'delete-recall') {
+        await removeRecord('recalls', pendingRecallConfirm.recall.id);
+        showToast(`Rappel supprimé pour ${pendingRecallConfirm.recall.patientName}.`, 'info');
+      }
+      setPendingRecallConfirm(null);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Erreur lors de l'exécution de l'action.", 'error');
+    } finally {
+      setConfirmRecallBusy(false);
     }
   };
 
@@ -1761,7 +2514,15 @@ export const RecallsView: React.FC = () => {
                       showToast("Créez d'abord un dossier patient.", 'error');
                       return;
                     }
-                    setForm({ ...form, patientId: patients[0]?.id || '' });
+                    setEditingRecall(null);
+                    setForm({
+                      patientId: patients[0]?.id || '',
+                      reason: 'Contrôle semestriel & Détartrage',
+                      dueDate: todayISO(),
+                      channel: 'SMS',
+                      status: 'À faire',
+                      notes: '',
+                    });
                     setShowModal(true);
                   }}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
@@ -1923,6 +2684,24 @@ export const RecallsView: React.FC = () => {
                         <td className="px-4 py-3 text-right whitespace-nowrap">
                           {canManageRecalls ? (
                             <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                              {apt.status === 'En attente' && permissions.canEditAppointments && (
+                                <button
+                                  type="button"
+                                  disabled={isRowBusy}
+                                  onClick={() =>
+                                    setPendingRecallConfirm({
+                                      kind: 'confirm-apt',
+                                      aptId: apt.id,
+                                      patientName: apt.patientName,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                                  title="Confirmer le rendez-vous"
+                                >
+                                  <Check className="h-3 w-3" />
+                                  <span>Confirmer RDV</span>
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 disabled={!phone || isRowBusy}
@@ -2059,7 +2838,21 @@ export const RecallsView: React.FC = () => {
                         </td>
                         <td className="px-4 py-3 text-right whitespace-nowrap">
                           {canManageRecalls ? (
-                            <div className="inline-flex items-center justify-end gap-1">
+                            <div className="inline-flex flex-wrap items-center justify-end gap-1">
+                              {r.status !== 'RDV pris' && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    setPendingRecallConfirm({ kind: 'confirm-rdv-pris', recall: r })
+                                  }
+                                  title="Confirmer que le patient a repris RDV"
+                                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                                >
+                                  <Check className="h-3 w-3" />
+                                  <span>RDV pris</span>
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 disabled={!patPhone || isBusy}
@@ -2102,6 +2895,39 @@ export const RecallsView: React.FC = () => {
                                 <Phone className="h-3 w-3" />
                                 <span>Appel</span>
                               </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  setEditingRecall(r);
+                                  setForm({
+                                    patientId: r.patientId,
+                                    reason: r.reason,
+                                    dueDate: r.dueDate || todayISO(),
+                                    channel: r.channel || 'SMS',
+                                    status: r.status || 'À faire',
+                                    notes: r.notes || '',
+                                  });
+                                  setShowModal(true);
+                                }}
+                                title="Modifier ce rappel"
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50"
+                              >
+                                <Pencil className="h-3 w-3" />
+                              </button>
+                              {actualRole === 'titulaire' && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    setPendingRecallConfirm({ kind: 'delete-recall', recall: r })
+                                  }
+                                  title="Supprimer ce rappel"
+                                  className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-800 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              )}
                             </div>
                           ) : (
                             <span className="text-[11px] text-slate-400">Lecture seule</span>
@@ -2121,47 +2947,70 @@ export const RecallsView: React.FC = () => {
         <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
           <div className="my-auto w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
-              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">Programmer un Rappel</h3>
-              <button type="button" onClick={() => setShowModal(false)} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                {editingRecall ? `Modifier Rappel — ${editingRecall.patientName}` : 'Programmer un Rappel'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingRecall(null);
+                  setShowModal(false);
+                }}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
                 <X className="h-4 w-4 text-slate-400" />
               </button>
             </div>
-            <form onSubmit={handleCreateRecall} className="mt-4 space-y-3 text-xs">
-              <select
-                value={form.patientId}
-                onChange={(e) => setForm({ ...form, patientId: e.target.value })}
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
-              >
-                {patients.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.firstName} {p.lastName}
-                  </option>
-                ))}
-              </select>
+            <form onSubmit={handleSaveRecall} className="mt-4 space-y-3 text-xs">
+              {!editingRecall && (
+                <select
+                  value={form.patientId}
+                  onChange={(e) => setForm({ ...form, patientId: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                >
+                  {patients.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.firstName} {p.lastName}
+                    </option>
+                  ))}
+                </select>
+              )}
               <input
                 required
                 value={form.reason}
                 onChange={(e) => setForm({ ...form, reason: e.target.value })}
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
               />
-              <div className="grid grid-cols-2 gap-3">
+              <div className={`grid grid-cols-1 gap-3 ${editingRecall ? 'sm:grid-cols-3' : 'sm:grid-cols-2'}`}>
                 <input
                   type="date"
                   value={form.dueDate}
                   onChange={(e) => setForm({ ...form, dueDate: e.target.value })}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+                  className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
                 />
                 <select
                   value={form.channel}
                   onChange={(e) =>
                     setForm({ ...form, channel: e.target.value as 'WhatsApp' | 'SMS' | 'Appel' })
                   }
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                  className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
                 >
                   <option value="SMS">SMS</option>
                   <option value="WhatsApp">WhatsApp</option>
                   <option value="Appel">Appel</option>
                 </select>
+                {editingRecall && (
+                  <select
+                    value={form.status}
+                    onChange={(e) => setForm({ ...form, status: e.target.value as Recall['status'] })}
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-2"
+                  >
+                    <option value="À faire">À faire</option>
+                    <option value="En retard">En retard</option>
+                    <option value="Envoyé">Envoyé</option>
+                    <option value="RDV pris">RDV pris</option>
+                  </select>
+                )}
               </div>
               <textarea
                 rows={3}
@@ -2175,7 +3024,10 @@ export const RecallsView: React.FC = () => {
                 <button
                   type="button"
                   disabled={savingRecall}
-                  onClick={() => setShowModal(false)}
+                  onClick={() => {
+                    setEditingRecall(null);
+                    setShowModal(false);
+                  }}
                   className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
                 >
                   Annuler
@@ -2185,13 +3037,42 @@ export const RecallsView: React.FC = () => {
                   disabled={savingRecall}
                   className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
                 >
-                  {savingRecall ? 'Enregistrement...' : 'Programmer'}
+                  {savingRecall ? 'Enregistrement...' : editingRecall ? 'Enregistrer' : 'Programmer'}
                 </button>
               </div>
             </form>
           </div>
         </div>
       )}
+
+      <ConfirmActionModal
+        open={Boolean(pendingRecallConfirm)}
+        tone={pendingRecallConfirm?.kind === 'delete-recall' ? 'danger' : 'primary'}
+        title={
+          pendingRecallConfirm?.kind === 'confirm-apt'
+            ? `Confirmer le rendez-vous de ${pendingRecallConfirm.patientName} ?`
+            : pendingRecallConfirm?.kind === 'confirm-rdv-pris'
+            ? `Marquer le rappel « RDV pris » ?`
+            : pendingRecallConfirm?.kind === 'delete-recall'
+            ? `Supprimer le rappel de ${pendingRecallConfirm.recall.patientName} ?`
+            : 'Confirmer'
+        }
+        description={
+          pendingRecallConfirm?.kind === 'confirm-apt'
+            ? `Le rendez-vous de ${pendingRecallConfirm.patientName} passera au statut Confirmé.`
+            : pendingRecallConfirm?.kind === 'confirm-rdv-pris'
+            ? `Confirmer que ${pendingRecallConfirm.recall.patientName} a repris un rendez-vous suite à cette relance ?`
+            : pendingRecallConfirm?.kind === 'delete-recall'
+            ? `Ce rappel (« ${pendingRecallConfirm.recall.reason} ») sera supprimé définitivement.`
+            : ''
+        }
+        confirmLabel={
+          pendingRecallConfirm?.kind === 'delete-recall' ? 'Supprimer définitivement' : 'Confirmer'
+        }
+        busy={confirmRecallBusy}
+        onCancel={() => setPendingRecallConfirm(null)}
+        onConfirm={() => void executePendingRecallConfirm()}
+      />
     </div>
   );
 };

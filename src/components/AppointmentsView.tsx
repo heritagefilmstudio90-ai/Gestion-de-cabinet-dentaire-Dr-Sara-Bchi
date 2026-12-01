@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronLeft,
@@ -13,10 +13,12 @@ import {
   X,
   CheckCircle2,
   AlertCircle,
+  FileText,
   Phone,
   PhoneCall,
   MessageCircle,
   MessageSquare,
+  Pencil,
   RotateCcw,
 } from 'lucide-react';
 import { useClinic } from '../context/ClinicContext';
@@ -31,6 +33,8 @@ import {
 } from '../lib/smsReminders';
 import { Appointment, AppointmentStatus, canAccessSection } from '../types/dental';
 import { AccessDeniedView } from './AccessDeniedView';
+import { ConfirmActionModal } from './ConfirmActionModal';
+import { PatientsView } from './PatientsView';
 
 function toMinutes(hhmm: string): number {
   const [h, m] = hhmm.split(':').map(Number);
@@ -50,6 +54,14 @@ function shiftMonthISO(isoDate: string, deltaMonths: number): string {
   const maxDay = new Date(targetFirst.getFullYear(), targetFirst.getMonth() + 1, 0).getDate();
   const clampedDay = Math.min(d, maxDay);
   return `${targetFirst.getFullYear()}-${String(targetFirst.getMonth() + 1).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
+}
+
+function normalizeSearchText(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
 }
 
 const STATUS_OPTIONS: AppointmentStatus[] = [
@@ -91,7 +103,6 @@ export const AppointmentsView: React.FC = () => {
     gatewayCapabilities,
     sendAppointmentReminder,
     logActivity,
-    openPatientFile,
     showToast,
   } = useClinic();
 
@@ -101,18 +112,29 @@ export const AppointmentsView: React.FC = () => {
   const [filterPractitioner, setFilterPractitioner] = useState<string>('all');
   const [filterStatus, setFilterStatus] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [searchDropdownOpen, setSearchDropdownOpen] = useState<boolean>(false);
   const [selectedAptId, setSelectedAptId] = useState<string | null>(null);
+  const [inlineDossierPatientId, setInlineDossierPatientId] = useState<string | null>(null);
   const [showMobileGrid, setShowMobileGrid] = useState(false);
 
   const [showModal, setShowModal] = useState(false);
   const [editingApt, setEditingApt] = useState<Appointment | null>(null);
-  const [confirmDeleteAptId, setConfirmDeleteAptId] = useState<string | null>(null);
+  const [modalPatientSearch, setModalPatientSearch] = useState<string>('');
+  const [modalPatientPickerOpen, setModalPatientPickerOpen] = useState<boolean>(false);
+  const modalPatientSearchRef = useRef<HTMLInputElement | null>(null);
+  const [pendingAptConfirm, setPendingAptConfirm] = useState<
+    | { kind: 'status'; apt: Appointment; nextStatus: AppointmentStatus }
+    | { kind: 'delete-apt'; apt: Appointment }
+    | { kind: 'booking-decision'; reqId: string; patientName: string; decision: 'Validé' | 'Refusé' }
+    | { kind: 'delete-booking'; reqId: string; patientName: string }
+    | null
+  >(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
   const [showBookingForm, setShowBookingForm] = useState(false);
   const [savingApt, setSavingApt] = useState(false);
   const [savingBooking, setSavingBooking] = useState(false);
   const [busyAptId, setBusyAptId] = useState<string | null>(null);
   const [busyBookingId, setBusyBookingId] = useState<string | null>(null);
-  const [deletingApt, setDeletingApt] = useState(false);
   const [sendingReminderKey, setSendingReminderKey] = useState<string | null>(null);
   const [reminderDraft, setReminderDraft] = useState<string>('');
   const [systemHealth, setSystemHealth] = useState<SystemHealthReport | null>(null);
@@ -137,7 +159,7 @@ export const AppointmentsView: React.FC = () => {
   }, [agendaFocus, clearAgendaFocus]);
 
   useEffect(() => {
-    setConfirmDeleteAptId(null);
+    setPendingAptConfirm(null);
   }, [selectedAptId, selectedDate]);
 
   useEffect(() => {
@@ -177,23 +199,94 @@ export const AppointmentsView: React.FC = () => {
 
   const chairs = clinicSettings?.chairs || ['Fauteuil 1', 'Fauteuil 2', 'Fauteuil 3'];
 
+  const patientById = useMemo(() => {
+    const map = new Map<string, (typeof patients)[number]>();
+    for (const p of patients) {
+      map.set(p.id, p);
+    }
+    return map;
+  }, [patients]);
+
+  const patientPhoneById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of patients) {
+      if (p.phone) map.set(p.id, p.phone);
+    }
+    return map;
+  }, [patients]);
+
   const filteredAppointments = useMemo(() => {
+    const q = normalizeSearchText(searchQuery);
     return appointments.filter((apt) => {
       if (filterPractitioner !== 'all' && apt.practitionerId !== filterPractitioner) return false;
       if (filterStatus !== 'all' && apt.status !== filterStatus) return false;
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        if (
-          !apt.patientName.toLowerCase().includes(q) &&
-          !apt.actType.toLowerCase().includes(q) &&
-          !apt.practitionerName.toLowerCase().includes(q)
-        ) {
+      if (q) {
+        const linkedPat = patientById.get(apt.patientId);
+        const haystack = normalizeSearchText(
+          `${apt.patientName} ${apt.patientPhone || ''} ${linkedPat?.fileNumber || ''} ${linkedPat?.phone || ''} ${apt.actType} ${apt.practitionerName}`
+        );
+        if (!haystack.includes(q)) {
           return false;
         }
       }
       return true;
     });
-  }, [appointments, filterPractitioner, filterStatus, searchQuery]);
+  }, [appointments, filterPractitioner, filterStatus, searchQuery, patientById]);
+
+  const quickSearchMatches = useMemo(() => {
+    const q = normalizeSearchText(searchQuery);
+    if (!q) {
+      return {
+        appointments: [] as Appointment[],
+        patients: [] as typeof patients,
+      };
+    }
+    const today = todayISO();
+    const matchedAppointments = filteredAppointments
+      .slice()
+      .sort((a, b) => {
+        const aFuture = a.date >= today ? 0 : 1;
+        const bFuture = b.date >= today ? 0 : 1;
+        if (aFuture !== bFuture) return aFuture - bFuture;
+        if (aFuture === 0) {
+          return `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`);
+        }
+        return `${b.date} ${b.startTime}`.localeCompare(`${a.date} ${a.startTime}`);
+      })
+      .slice(0, 8);
+
+    const matchedPatients = patients
+      .filter((p) => {
+        const haystack = normalizeSearchText(
+          `${p.firstName} ${p.lastName} ${p.lastName} ${p.firstName} ${p.fileNumber || ''} ${p.phone || ''} ${p.cin || ''}`
+        );
+        return haystack.includes(q);
+      })
+      .slice(0, 6);
+
+    return {
+      appointments: matchedAppointments,
+      patients: matchedPatients,
+    };
+  }, [searchQuery, filteredAppointments, patients]);
+
+  const modalFilteredPatients = useMemo(() => {
+    const q = normalizeSearchText(modalPatientSearch);
+    if (!q) return patients.slice(0, 12);
+    return patients
+      .filter((p) => {
+        const haystack = normalizeSearchText(
+          `${p.firstName} ${p.lastName} ${p.lastName} ${p.firstName} ${p.fileNumber || ''} ${p.phone || ''} ${p.cin || ''}`
+        );
+        return haystack.includes(q);
+      })
+      .slice(0, 15);
+  }, [patients, modalPatientSearch]);
+
+  const selectedModalPatient = useMemo(
+    () => (formState.patientId ? patientById.get(formState.patientId) || null : null),
+    [formState.patientId, patientById]
+  );
 
   const dayAppointments = useMemo(
     () =>
@@ -207,14 +300,6 @@ export const AppointmentsView: React.FC = () => {
     () => appointments.find((a) => a.id === selectedAptId) || dayAppointments[0] || null,
     [appointments, selectedAptId, dayAppointments]
   );
-
-  const patientPhoneById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const p of patients) {
-      if (p.phone) map.set(p.id, p.phone);
-    }
-    return map;
-  }, [patients]);
 
   const resolvedSmsSettings = useMemo(
     () => resolveSmsReminderSettings(clinicSettings),
@@ -411,15 +496,27 @@ export const AppointmentsView: React.FC = () => {
     }
   };
 
-  const focusAppointmentDetails = (aptId: string) => {
-    setSelectedAptId(aptId);
-    if (typeof window !== 'undefined' && window.innerWidth < 1280) {
-      window.setTimeout(() => {
-        document
-          .getElementById('appointment-details-panel')
-          ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }, 60);
+  const openInlinePatientDossier = (patientId: string, apt?: Appointment) => {
+    if (apt) {
+      setSelectedAptId(apt.id);
     }
+    if (!canAccessSection(activeRole, 'patients')) {
+      showToast('Accès au répertoire patients non autorisé.', 'error');
+      return;
+    }
+    const pat = patientById.get(patientId);
+    if (!pat) {
+      showToast("Ce dossier patient n'est pas rattaché à votre profil.", 'error');
+      return;
+    }
+    setInlineDossierPatientId(patientId);
+    void logActivity({
+      category: 'patient',
+      title: `Dossier patient ouvert (Agenda) : ${pat.firstName} ${pat.lastName}`,
+      detail: `${pat.fileNumber} · ${pat.insuranceType}`,
+      section: 'appointments',
+      patientId: pat.id,
+    });
   };
 
   const conflictingModalApt = useMemo(() => {
@@ -444,20 +541,25 @@ export const AppointmentsView: React.FC = () => {
     );
   }, [showModal, editingApt, appointments, formState.date, formState.startTime, formState.durationMinutes, formState.practitionerId, formState.chair]);
 
-  const openNewAppointmentModal = (prefillDate?: string, prefillTime?: string, prefillPractitioner?: string) => {
-    const firstPatient = patients[0];
+  const openNewAppointmentModal = (
+    prefillDate?: string,
+    prefillTime?: string,
+    prefillPractitioner?: string,
+    prefillChair?: string,
+    prefillPatientId?: string
+  ) => {
     const effectivePrac =
       actualRole === 'collaborateur' && user
         ? practitioners.find((p) => p.uid === user.uid)
         : practitioners.find((p) => p.uid === prefillPractitioner) || practitioners[0];
     setEditingApt(null);
     setFormState({
-      patientId: firstPatient?.id || '',
+      patientId: prefillPatientId || '',
       practitionerId:
         actualRole === 'collaborateur' && user
           ? user.uid
           : prefillPractitioner || effectivePrac?.uid || user?.uid || '',
-      chair: effectivePrac?.chairName || chairs[0] || 'Fauteuil 1',
+      chair: prefillChair || effectivePrac?.chairName || chairs[0] || 'Fauteuil 1',
       date: prefillDate || selectedDate,
       startTime: prefillTime || '09:00',
       durationMinutes: actsCatalog[0]?.defaultDuration || 30,
@@ -466,7 +568,14 @@ export const AppointmentsView: React.FC = () => {
       notes: '',
       isUrgent: false,
     });
+    setModalPatientSearch('');
+    setModalPatientPickerOpen(!prefillPatientId);
     setShowModal(true);
+    if (!prefillPatientId && typeof window !== 'undefined') {
+      window.setTimeout(() => {
+        modalPatientSearchRef.current?.focus();
+      }, 60);
+    }
   };
 
   const openEditAppointmentModal = (apt: Appointment) => {
@@ -483,6 +592,8 @@ export const AppointmentsView: React.FC = () => {
       notes: apt.notes || '',
       isUrgent: apt.isUrgent,
     });
+    setModalPatientSearch('');
+    setModalPatientPickerOpen(false);
     setShowModal(true);
   };
 
@@ -658,6 +769,45 @@ export const AppointmentsView: React.FC = () => {
       showToast(err instanceof Error ? err.message : 'Impossible de traiter la pré-réservation.', 'error');
     } finally {
       setBusyBookingId(null);
+    }
+  };
+
+  const handleDeleteBookingRequest = async (reqId: string) => {
+    if (actualRole !== 'titulaire' || busyBookingId === reqId) return;
+    setBusyBookingId(reqId);
+    try {
+      await removeRecord('bookingRequests', reqId);
+      showToast('Demande de pré-réservation supprimée.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Impossible de supprimer cette demande.', 'error');
+    } finally {
+      setBusyBookingId(null);
+    }
+  };
+
+  const executePendingConfirm = async () => {
+    if (!pendingAptConfirm || confirmBusy) return;
+    setConfirmBusy(true);
+    try {
+      if (pendingAptConfirm.kind === 'status') {
+        await handleStatusChange(pendingAptConfirm.apt, pendingAptConfirm.nextStatus);
+      } else if (pendingAptConfirm.kind === 'delete-apt') {
+        await removeRecord('appointments', pendingAptConfirm.apt.id);
+        setSelectedAptId(null);
+        showToast('Rendez-vous supprimé définitivement.', 'success');
+      } else if (pendingAptConfirm.kind === 'booking-decision') {
+        await handleValidateBookingRequest(pendingAptConfirm.reqId, pendingAptConfirm.decision);
+      } else if (pendingAptConfirm.kind === 'delete-booking') {
+        await handleDeleteBookingRequest(pendingAptConfirm.reqId);
+      }
+      setPendingAptConfirm(null);
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Erreur lors de l'exécution de l'action.",
+        'error'
+      );
+    } finally {
+      setConfirmBusy(false);
     }
   };
 
@@ -884,15 +1034,143 @@ export const AppointmentsView: React.FC = () => {
           ))}
         </select>
 
-        <div className="relative w-full sm:flex-1 sm:min-w-[220px] sm:max-w-sm">
-          <Search className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+        <div className="relative w-full sm:flex-1 sm:min-w-[240px] sm:max-w-md">
+          <Search className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Rechercher un patient, acte, praticien..."
-            className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 pl-8 pr-3 py-2 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+            onFocus={() => setSearchDropdownOpen(true)}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              setSearchDropdownOpen(true);
+            }}
+            placeholder="Rechercher un nom de patient, N° dossier, téléphone..."
+            className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 pl-8 pr-8 py-2 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
           />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setSearchDropdownOpen(false);
+              }}
+              aria-label="Effacer la recherche"
+              className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-600"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+
+          {searchDropdownOpen && searchQuery.trim() && (
+            <div className="absolute left-0 right-0 top-full mt-1.5 z-40 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl overflow-hidden max-h-[380px] overflow-y-auto">
+              <div className="flex items-center justify-between px-3 py-2 bg-slate-50 dark:bg-slate-800/70 border-b border-slate-100 dark:border-slate-800 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                <span>
+                  Résultats rapides ({quickSearchMatches.appointments.length} RDV · {quickSearchMatches.patients.length} patients)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSearchDropdownOpen(false)}
+                  className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                >
+                  Fermer
+                </button>
+              </div>
+
+              {quickSearchMatches.appointments.length === 0 && quickSearchMatches.patients.length === 0 ? (
+                <div className="p-4 text-center text-xs text-slate-500 dark:text-slate-400">
+                  Aucun patient ni rendez-vous trouvé pour « {searchQuery} ».
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {quickSearchMatches.appointments.length > 0 && (
+                    <div className="p-2 space-y-1">
+                      <p className="px-1.5 text-[10px] font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
+                        Rendez-vous correspondants (cliquer pour ouvrir)
+                      </p>
+                      {quickSearchMatches.appointments.map((apt) => (
+                        <button
+                          key={apt.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedDate(apt.date);
+                            setViewMode('jour');
+                            setSearchDropdownOpen(false);
+                            openInlinePatientDossier(apt.patientId, apt);
+                          }}
+                          className="w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs hover:bg-sky-50 dark:hover:bg-sky-950/40 transition-colors"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                              {apt.patientName}
+                            </p>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                              {apt.actType} · {apt.practitionerName}
+                            </p>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <p className="font-mono text-[11px] font-semibold text-sky-700 dark:text-sky-400 tabular-nums">
+                              {formatDateFR(apt.date)} · {apt.startTime}
+                            </p>
+                            <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                              {apt.status}
+                            </span>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {quickSearchMatches.patients.length > 0 && (
+                    <div className="p-2 space-y-1">
+                      <p className="px-1.5 text-[10px] font-semibold uppercase tracking-wide text-slate-400 dark:text-slate-500">
+                        Fiches patients ({quickSearchMatches.patients.length})
+                      </p>
+                      {quickSearchMatches.patients.map((pat) => (
+                        <div
+                          key={pat.id}
+                          className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs hover:bg-slate-50 dark:hover:bg-slate-800/60"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                              {pat.firstName} {pat.lastName}
+                            </p>
+                            <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                              {pat.fileNumber} {pat.phone ? `· ${pat.phone}` : ''}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {permissions.canEditAppointments && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSearchDropdownOpen(false);
+                                  openNewAppointmentModal(selectedDate, '09:00', undefined, undefined, pat.id);
+                                }}
+                                className="inline-flex items-center gap-1 rounded-md bg-sky-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-sky-700"
+                              >
+                                <Plus className="h-3 w-3" />
+                                <span>Planifier</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSearchDropdownOpen(false);
+                                openInlinePatientDossier(pat.id);
+                              }}
+                              className="rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
+                            >
+                              Dossier
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="ml-auto flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
@@ -954,7 +1232,7 @@ export const AppointmentsView: React.FC = () => {
                 type="date"
                 value={bookingForm.preferredDate}
                 onChange={(e) => setBookingForm({ ...bookingForm, preferredDate: e.target.value })}
-                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-slate-100"
+                className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-slate-100"
               />
               <select
                 value={bookingForm.preferredSlot}
@@ -1015,24 +1293,59 @@ export const AppointmentsView: React.FC = () => {
                     <span className="font-mono tabular-nums">{formatDateFR(req.preferredDate)}</span> · {req.preferredSlot || 'Flexible'}
                   </p>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">{req.reason}</p>
-                  {req.status === 'En attente' && permissions.canEditAppointments && (
-                    <div className="grid grid-cols-2 gap-2 pt-1">
-                      <button
-                        type="button"
-                        disabled={busyBookingId === req.id}
-                        onClick={() => handleValidateBookingRequest(req.id, 'Validé')}
-                        className="min-h-[40px] rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-60"
-                      >
-                        Valider
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busyBookingId === req.id}
-                        onClick={() => handleValidateBookingRequest(req.id, 'Refusé')}
-                        className="min-h-[40px] rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60"
-                      >
-                        Refuser
-                      </button>
+                  {(permissions.canEditAppointments || actualRole === 'titulaire') && (
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      {req.status === 'En attente' && permissions.canEditAppointments && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busyBookingId === req.id}
+                            onClick={() =>
+                              setPendingAptConfirm({
+                                kind: 'booking-decision',
+                                reqId: req.id,
+                                patientName: req.patientName,
+                                decision: 'Validé',
+                              })
+                            }
+                            className="flex-1 min-h-[40px] rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-60"
+                          >
+                            Confirmer / Valider
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyBookingId === req.id}
+                            onClick={() =>
+                              setPendingAptConfirm({
+                                kind: 'booking-decision',
+                                reqId: req.id,
+                                patientName: req.patientName,
+                                decision: 'Refusé',
+                              })
+                            }
+                            className="flex-1 min-h-[40px] rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60"
+                          >
+                            Refuser
+                          </button>
+                        </>
+                      )}
+                      {actualRole === 'titulaire' && (
+                        <button
+                          type="button"
+                          disabled={busyBookingId === req.id}
+                          onClick={() =>
+                            setPendingAptConfirm({
+                              kind: 'delete-booking',
+                              reqId: req.id,
+                              patientName: req.patientName,
+                            })
+                          }
+                          className="min-h-[40px] inline-flex items-center justify-center gap-1 rounded-lg border border-red-200 dark:border-red-800 px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60 disabled:opacity-60"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>Supprimer</span>
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1074,26 +1387,58 @@ export const AppointmentsView: React.FC = () => {
                         {req.status}
                       </span>
                     </td>
-                    <td className="py-3 text-right space-x-2">
+                    <td className="py-3 text-right space-x-1.5 whitespace-nowrap">
                       {req.status === 'En attente' && permissions.canEditAppointments && (
                         <>
                           <button
                             type="button"
                             disabled={busyBookingId === req.id}
-                            onClick={() => handleValidateBookingRequest(req.id, 'Validé')}
+                            onClick={() =>
+                              setPendingAptConfirm({
+                                kind: 'booking-decision',
+                                reqId: req.id,
+                                patientName: req.patientName,
+                                decision: 'Validé',
+                              })
+                            }
                             className="rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-60"
                           >
-                            Valider
+                            Confirmer / Valider
                           </button>
                           <button
                             type="button"
                             disabled={busyBookingId === req.id}
-                            onClick={() => handleValidateBookingRequest(req.id, 'Refusé')}
+                            onClick={() =>
+                              setPendingAptConfirm({
+                                kind: 'booking-decision',
+                                reqId: req.id,
+                                patientName: req.patientName,
+                                decision: 'Refusé',
+                              })
+                            }
                             className="rounded-md border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60"
                           >
                             Refuser
                           </button>
                         </>
+                      )}
+                      {actualRole === 'titulaire' && (
+                        <button
+                          type="button"
+                          disabled={busyBookingId === req.id}
+                          onClick={() =>
+                            setPendingAptConfirm({
+                              kind: 'delete-booking',
+                              reqId: req.id,
+                              patientName: req.patientName,
+                            })
+                          }
+                          title="Supprimer cette pré-réservation"
+                          className="inline-flex items-center gap-1 rounded-md border border-red-200 dark:border-red-800 px-2 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60 disabled:opacity-60"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          <span>Supprimer</span>
+                        </button>
                       )}
                     </td>
                   </tr>
@@ -1119,13 +1464,25 @@ export const AppointmentsView: React.FC = () => {
                         {dayAppointments.length} rendez-vous prévu{dayAppointments.length > 1 ? 's' : ''}
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setShowMobileGrid((v) => !v)}
-                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap"
-                    >
-                      {showMobileGrid ? 'Liste compacte' : 'Grille horaire'}
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      {permissions.canEditAppointments && (
+                        <button
+                          type="button"
+                          onClick={() => openNewAppointmentModal(selectedDate)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-sky-700 whitespace-nowrap"
+                        >
+                          <Plus className="h-3 w-3" />
+                          <span>+ RDV</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setShowMobileGrid((v) => !v)}
+                        className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap"
+                      >
+                        {showMobileGrid ? 'Liste compacte' : 'Grille horaire'}
+                      </button>
+                    </div>
                   </div>
 
                   {!showMobileGrid && (
@@ -1157,8 +1514,8 @@ export const AppointmentsView: React.FC = () => {
                           return (
                             <div
                               key={apt.id}
-                              onClick={() => focusAppointmentDetails(apt.id)}
-                              className={`rounded-xl border p-3 space-y-2.5 transition-all ${
+                              onClick={() => openInlinePatientDossier(apt.patientId, apt)}
+                              className={`rounded-xl border p-3 space-y-2.5 transition-all cursor-pointer ${
                                 selectedApt?.id === apt.id ? 'ring-2 ring-sky-500' : ''
                               } ${STATUS_STYLE[apt.status]}`}
                             >
@@ -1283,8 +1640,33 @@ export const AppointmentsView: React.FC = () => {
                             gridTemplateColumns: `80px repeat(${Math.max(1, columns.length)}, minmax(180px, 1fr))`,
                           }}
                         >
-                          <div className="p-3 font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                            <div>{slot}</div>
+                          <div
+                            role={permissions.canEditAppointments ? 'button' : undefined}
+                            tabIndex={permissions.canEditAppointments ? 0 : undefined}
+                            onClick={() => {
+                              if (permissions.canEditAppointments) {
+                                openNewAppointmentModal(selectedDate, slot);
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (permissions.canEditAppointments && (e.key === 'Enter' || e.key === ' ')) {
+                                e.preventDefault();
+                                openNewAppointmentModal(selectedDate, slot);
+                              }
+                            }}
+                            title={permissions.canEditAppointments ? `Planifier un rendez-vous à ${slot}` : undefined}
+                            className={`p-3 font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums ${
+                              permissions.canEditAppointments
+                                ? 'cursor-pointer hover:bg-sky-50/70 dark:hover:bg-sky-950/30 hover:text-sky-700 dark:hover:text-sky-300 transition-colors'
+                                : ''
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span>{slot}</span>
+                              {permissions.canEditAppointments && (
+                                <Plus className="h-3 w-3 opacity-60" />
+                              )}
+                            </div>
                             {state === 'lunch' && (
                               <div className="mt-0.5 font-sans text-[10px] font-medium text-slate-400 dark:text-slate-500">
                                 Pause
@@ -1308,16 +1690,28 @@ export const AppointmentsView: React.FC = () => {
                               <div
                                 key={col.key}
                                 onClick={() => {
-                                  if (cellApts.length === 0 && permissions.canEditAppointments) {
+                                  if (permissions.canEditAppointments) {
                                     openNewAppointmentModal(
                                       selectedDate,
                                       slot,
-                                      groupBy === 'practitioner' ? col.key : undefined
+                                      groupBy === 'practitioner' ? col.key : undefined,
+                                      groupBy === 'chair' ? col.key : undefined
                                     );
                                   }
                                 }}
-                                className="border-l border-slate-100 dark:border-slate-800 p-1.5 space-y-1.5 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors cursor-pointer"
+                                title={
+                                  permissions.canEditAppointments
+                                    ? `Ajouter un rendez-vous à ${slot} (${col.title})`
+                                    : undefined
+                                }
+                                className="group relative border-l border-slate-100 dark:border-slate-800 p-1.5 space-y-1.5 hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors cursor-pointer"
                               >
+                                {permissions.canEditAppointments && cellApts.length === 0 && (
+                                  <div className="opacity-0 group-hover:opacity-100 transition-opacity flex items-center gap-1 text-[10px] font-medium text-sky-600 dark:text-sky-400 px-1 py-0.5">
+                                    <Plus className="h-3 w-3" />
+                                    <span>RDV {slot}</span>
+                                  </div>
+                                )}
                                 {cellApts.map((apt) => {
                                   const waitMin =
                                     apt.status === "Arrivé en salle d'attente"
@@ -1330,18 +1724,19 @@ export const AppointmentsView: React.FC = () => {
                                       key={apt.id}
                                       role="button"
                                       tabIndex={0}
+                                      title={`Cliquer pour ouvrir directement le dossier de ${apt.patientName}`}
                                       onClick={(e) => {
                                         e.stopPropagation();
-                                        setSelectedAptId(apt.id);
+                                        openInlinePatientDossier(apt.patientId, apt);
                                       }}
                                       onKeyDown={(e) => {
                                         if (e.key === 'Enter' || e.key === ' ') {
                                           e.preventDefault();
                                           e.stopPropagation();
-                                          setSelectedAptId(apt.id);
+                                          openInlinePatientDossier(apt.patientId, apt);
                                         }
                                       }}
-                                      className={`w-full rounded-lg border p-2 text-left transition-all cursor-pointer ${
+                                      className={`w-full rounded-lg border p-2 text-left transition-all cursor-pointer hover:shadow-xs ${
                                         selectedApt?.id === apt.id ? 'ring-2 ring-sky-500' : ''
                                       } ${STATUS_STYLE[apt.status]}`}
                                     >
@@ -1430,19 +1825,31 @@ export const AppointmentsView: React.FC = () => {
                     .sort((a, b) => a.startTime.localeCompare(b.startTime));
                   return (
                     <div key={dayIso} className="p-3 space-y-2 md:min-h-[340px]">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedDate(dayIso);
-                          setViewMode('jour');
-                        }}
-                        className={`w-full text-left pb-2 border-b border-slate-100 dark:border-slate-800 ${
-                          dayIso === selectedDate ? 'text-sky-700 dark:text-sky-400 font-bold' : 'text-slate-800 dark:text-slate-200 font-semibold'
-                        }`}
-                      >
-                        <p className="text-xs">{formatDateFR(dayIso)}</p>
-                        <p className="text-[11px] font-normal text-slate-500 dark:text-slate-400">{list.length} RDV</p>
-                      </button>
+                      <div className="flex items-start justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedDate(dayIso);
+                            setViewMode('jour');
+                          }}
+                          className={`flex-1 text-left ${
+                            dayIso === selectedDate ? 'text-sky-700 dark:text-sky-400 font-bold' : 'text-slate-800 dark:text-slate-200 font-semibold'
+                          }`}
+                        >
+                          <p className="text-xs">{formatDateFR(dayIso)}</p>
+                          <p className="text-[11px] font-normal text-slate-500 dark:text-slate-400">{list.length} RDV</p>
+                        </button>
+                        {permissions.canEditAppointments && (
+                          <button
+                            type="button"
+                            onClick={() => openNewAppointmentModal(dayIso, '09:00')}
+                            title={`Ajouter un rendez-vous le ${formatDateFR(dayIso)}`}
+                            className="rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-1 text-sky-600 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/40"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
                       <div className="space-y-1.5">
                         {list.map((apt) => {
                           const phone = getAptPhone(apt);
@@ -1452,14 +1859,15 @@ export const AppointmentsView: React.FC = () => {
                               key={apt.id}
                               role="button"
                               tabIndex={0}
-                              onClick={() => focusAppointmentDetails(apt.id)}
+                              title={`Cliquer pour ouvrir directement le dossier de ${apt.patientName}`}
+                              onClick={() => openInlinePatientDossier(apt.patientId, apt)}
                               onKeyDown={(e) => {
                                 if (e.key === 'Enter' || e.key === ' ') {
                                   e.preventDefault();
-                                  focusAppointmentDetails(apt.id);
+                                  openInlinePatientDossier(apt.patientId, apt);
                                 }
                               }}
-                              className={`w-full rounded-lg border p-2 text-left text-[11px] cursor-pointer ${
+                              className={`w-full rounded-lg border p-2 text-left text-[11px] cursor-pointer hover:shadow-xs ${
                                 selectedApt?.id === apt.id ? 'ring-2 ring-sky-500' : ''
                               } ${STATUS_STYLE[apt.status]}`}
                             >
@@ -1650,12 +2058,20 @@ export const AppointmentsView: React.FC = () => {
                       <span className="text-slate-500 dark:text-slate-400">Patient</span>
                       <button
                         type="button"
-                        onClick={() => openPatientFile(selectedApt.patientId)}
+                        onClick={() => openInlinePatientDossier(selectedApt.patientId, selectedApt)}
                         className="font-semibold text-sky-700 dark:text-sky-400 hover:underline text-right"
                       >
                         {selectedApt.patientName}
                       </button>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => openInlinePatientDossier(selectedApt.patientId, selectedApt)}
+                      className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50/80 dark:bg-sky-950/50 px-3 py-1.5 text-[11px] font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60 transition-colors"
+                    >
+                      <FileText className="h-3.5 w-3.5 shrink-0" />
+                      <span>Voir le dossier 360° ici</span>
+                    </button>
                     <div className="flex justify-between gap-2">
                       <span className="text-slate-500 dark:text-slate-400">Téléphone</span>
                       <span className="font-mono text-slate-800 dark:text-slate-200 tabular-nums">
@@ -1804,6 +2220,17 @@ export const AppointmentsView: React.FC = () => {
                   {permissions.canEditAppointments && (
                     <div className="space-y-2 border-t border-slate-100 dark:border-slate-800 pt-3">
                       <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Cycle de vie du rendez-vous</p>
+                      {selectedApt.status === 'En attente' && (
+                        <button
+                          type="button"
+                          disabled={busyAptId === selectedApt.id}
+                          onClick={() => handleStatusChange(selectedApt, 'Confirmé')}
+                          className="w-full flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-2 text-xs font-semibold text-white transition-colors disabled:opacity-60"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                          <span>Confirmer ce rendez-vous</span>
+                        </button>
+                      )}
                       <div className="grid grid-cols-2 gap-1.5">
                         <button
                           type="button"
@@ -1834,7 +2261,13 @@ export const AppointmentsView: React.FC = () => {
                         <button
                           type="button"
                           disabled={busyAptId === selectedApt.id}
-                          onClick={() => handleStatusChange(selectedApt, 'Absent')}
+                          onClick={() =>
+                            setPendingAptConfirm({
+                              kind: 'status',
+                              apt: selectedApt,
+                              nextStatus: 'Absent',
+                            })
+                          }
                           className="rounded-lg border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/60 px-2 py-1.5 text-[11px] font-medium text-red-800 dark:text-red-200 hover:bg-red-100 dark:hover:bg-red-900/60 disabled:opacity-60"
                         >
                           Absent
@@ -1846,58 +2279,41 @@ export const AppointmentsView: React.FC = () => {
                           type="button"
                           disabled={busyAptId === selectedApt.id}
                           onClick={() => openEditAppointmentModal(selectedApt)}
-                          className="flex-1 rounded-lg bg-sky-600 py-1.5 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                          className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-600 py-1.5 px-2.5 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-60"
                         >
-                          Modifier / Reporter
+                          <Pencil className="h-3 w-3" />
+                          <span>Modifier / Reporter</span>
                         </button>
                         <button
                           type="button"
                           disabled={busyAptId === selectedApt.id}
-                          onClick={() => handleStatusChange(selectedApt, 'Annulé')}
+                          onClick={() =>
+                            setPendingAptConfirm({
+                              kind: 'status',
+                              apt: selectedApt,
+                              nextStatus: 'Annulé',
+                            })
+                          }
                           className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60"
                         >
-                          Annuler
+                          Annuler RDV
                         </button>
                         {actualRole === 'titulaire' && (
-                          confirmDeleteAptId === selectedApt.id ? (
-                            <button
-                              type="button"
-                              disabled={deletingApt}
-                              onClick={async () => {
-                                if (deletingApt) return;
-                                setDeletingApt(true);
-                                try {
-                                  await removeRecord('appointments', selectedApt.id);
-                                  setConfirmDeleteAptId(null);
-                                  setSelectedAptId(null);
-                                  showToast('Rendez-vous supprimé définitivement.', 'success');
-                                } catch (err) {
-                                  showToast(
-                                    err instanceof Error
-                                      ? err.message
-                                      : 'Impossible de supprimer le rendez-vous.',
-                                    'error'
-                                  );
-                                } finally {
-                                  setDeletingApt(false);
-                                }
-                              }}
-                              className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-60"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                              <span>{deletingApt ? 'Suppression...' : 'Confirmer'}</span>
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={deletingApt}
-                              onClick={() => setConfirmDeleteAptId(selectedApt.id)}
-                              title="Supprimer le rendez-vous"
-                              className="rounded-lg border border-red-200 dark:border-red-800 px-2.5 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60 disabled:opacity-60"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          )
+                          <button
+                            type="button"
+                            disabled={busyAptId === selectedApt.id}
+                            onClick={() =>
+                              setPendingAptConfirm({
+                                kind: 'delete-apt',
+                                apt: selectedApt,
+                              })
+                            }
+                            title="Supprimer le rendez-vous"
+                            className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-800 px-2.5 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60 disabled:opacity-60"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span>Supprimer</span>
+                          </button>
                         )}
                       </div>
                     </div>
@@ -1932,21 +2348,118 @@ export const AppointmentsView: React.FC = () => {
 
             <form onSubmit={handleSaveAppointment} className="mt-4 space-y-3 text-xs">
               <div>
-                <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Patient</label>
-                <select
-                  required
-                  disabled={Boolean(editingApt && (actualRole === 'collaborateur' || actualRole === 'secretaire'))}
-                  value={formState.patientId}
-                  onChange={(e) => setFormState({ ...formState, patientId: e.target.value })}
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-slate-900 dark:text-slate-100 disabled:opacity-60"
-                >
-                  <option value="">Sélectionner un patient</option>
-                  {patients.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.fileNumber} — {p.firstName} {p.lastName} ({p.phone})
-                    </option>
-                  ))}
-                </select>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block font-medium text-slate-700 dark:text-slate-200">
+                    Patient (Recherche rapide par nom, dossier ou téléphone)
+                  </label>
+                  {selectedModalPatient &&
+                    !(Boolean(editingApt) && (actualRole === 'collaborateur' || actualRole === 'secretaire')) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setModalPatientPickerOpen(true);
+                          setModalPatientSearch('');
+                          window.setTimeout(() => modalPatientSearchRef.current?.focus(), 40);
+                        }}
+                        className="text-[11px] font-semibold text-sky-600 dark:text-sky-400 hover:underline"
+                      >
+                        Changer de patient
+                      </button>
+                    )}
+                </div>
+
+                {selectedModalPatient && !modalPatientPickerOpen ? (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/40 px-3 py-2">
+                    <div className="min-w-0">
+                      <p className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {selectedModalPatient.firstName} {selectedModalPatient.lastName}
+                      </p>
+                      <p className="font-mono text-[11px] text-slate-600 dark:text-slate-300 truncate tabular-nums">
+                        {selectedModalPatient.fileNumber}
+                        {selectedModalPatient.phone ? ` · ${selectedModalPatient.phone}` : ''}
+                        {selectedModalPatient.insuranceType ? ` · ${selectedModalPatient.insuranceType}` : ''}
+                      </p>
+                    </div>
+                    {!(Boolean(editingApt) && (actualRole === 'collaborateur' || actualRole === 'secretaire')) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setModalPatientPickerOpen(true);
+                          setModalPatientSearch('');
+                          window.setTimeout(() => modalPatientSearchRef.current?.focus(), 40);
+                        }}
+                        className="shrink-0 rounded-md border border-sky-200 dark:border-sky-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50"
+                      >
+                        Rechercher
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <div className="relative">
+                      <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        ref={modalPatientSearchRef}
+                        type="text"
+                        disabled={Boolean(editingApt && (actualRole === 'collaborateur' || actualRole === 'secretaire'))}
+                        value={modalPatientSearch}
+                        onChange={(e) => setModalPatientSearch(e.target.value)}
+                        placeholder="Tapez un nom, prénom, N° dossier ou téléphone..."
+                        className="w-full rounded-lg border border-sky-300 dark:border-sky-700 bg-white dark:bg-slate-800 pl-8 pr-8 py-2 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none disabled:opacity-60"
+                      />
+                      {modalPatientSearch && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setModalPatientSearch('');
+                            modalPatientSearchRef.current?.focus();
+                          }}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="max-h-44 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 divide-y divide-slate-100 dark:divide-slate-700/70">
+                      {modalFilteredPatients.length === 0 ? (
+                        <p className="p-3 text-center text-[11px] text-slate-500 dark:text-slate-400">
+                          Aucun patient trouvé pour « {modalPatientSearch} ».
+                        </p>
+                      ) : (
+                        modalFilteredPatients.map((p) => {
+                          const isSelected = p.id === formState.patientId;
+                          return (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onClick={() => {
+                                setFormState({ ...formState, patientId: p.id });
+                                setModalPatientSearch('');
+                                setModalPatientPickerOpen(false);
+                              }}
+                              className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-left transition-colors ${
+                                isSelected
+                                  ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-900 dark:text-sky-100 font-semibold'
+                                  : 'hover:bg-slate-50 dark:hover:bg-slate-700/60 text-slate-800 dark:text-slate-200'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <p className="truncate font-medium">
+                                  {p.firstName} {p.lastName}
+                                </p>
+                                <p className="font-mono text-[10px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                                  {p.fileNumber} {p.phone ? `· ${p.phone}` : ''}
+                                </p>
+                              </div>
+                              {isSelected && <Check className="h-3.5 w-3.5 text-sky-600 shrink-0" />}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -2355,6 +2868,167 @@ export const AppointmentsView: React.FC = () => {
           </div>
         );
       })()}
+
+      <ConfirmActionModal
+        open={Boolean(pendingAptConfirm)}
+        tone={
+          pendingAptConfirm?.kind === 'delete-apt' ||
+          pendingAptConfirm?.kind === 'delete-booking'
+            ? 'danger'
+            : pendingAptConfirm?.kind === 'booking-decision' &&
+              pendingAptConfirm.decision === 'Validé'
+            ? 'primary'
+            : 'warning'
+        }
+        title={
+          pendingAptConfirm?.kind === 'delete-apt'
+            ? 'Supprimer ce rendez-vous ?'
+            : pendingAptConfirm?.kind === 'delete-booking'
+            ? 'Supprimer cette demande en ligne ?'
+            : pendingAptConfirm?.kind === 'booking-decision'
+            ? pendingAptConfirm.decision === 'Validé'
+              ? 'Confirmer et valider la pré-réservation ?'
+              : 'Refuser la pré-réservation ?'
+            : pendingAptConfirm?.kind === 'status'
+            ? `Marquer le rendez-vous « ${pendingAptConfirm.nextStatus} » ?`
+            : 'Confirmer l’action'
+        }
+        description={
+          pendingAptConfirm?.kind === 'delete-apt'
+            ? `Le rendez-vous de ${pendingAptConfirm.apt.patientName} du ${formatDateFR(
+                pendingAptConfirm.apt.date
+              )} à ${pendingAptConfirm.apt.startTime} sera supprimé définitivement.`
+            : pendingAptConfirm?.kind === 'delete-booking'
+            ? `La demande de pré-réservation de ${pendingAptConfirm.patientName} sera supprimée définitivement.`
+            : pendingAptConfirm?.kind === 'booking-decision'
+            ? pendingAptConfirm.decision === 'Validé'
+              ? `Confirmer la validation de la demande pour ${pendingAptConfirm.patientName} ?`
+              : `Confirmer le refus de la demande pour ${pendingAptConfirm.patientName} ?`
+            : pendingAptConfirm?.kind === 'status'
+            ? `Confirmer le passage au statut « ${pendingAptConfirm.nextStatus} » pour ${pendingAptConfirm.apt.patientName} ?`
+            : ''
+        }
+        confirmLabel={
+          pendingAptConfirm?.kind === 'delete-apt' || pendingAptConfirm?.kind === 'delete-booking'
+            ? 'Supprimer définitivement'
+            : pendingAptConfirm?.kind === 'booking-decision'
+            ? pendingAptConfirm.decision === 'Validé'
+              ? 'Confirmer la validation'
+              : 'Confirmer le refus'
+            : 'Confirmer'
+        }
+        busy={confirmBusy}
+        onCancel={() => setPendingAptConfirm(null)}
+        onConfirm={() => void executePendingConfirm()}
+      />
+
+      {/* Dossier Patient 360° ouvert directement sur place sans quitter l'agenda */}
+      {inlineDossierPatientId && (
+        <div
+          onClick={() => setInlineDossierPatientId(null)}
+          className="fixed inset-0 z-40 flex flex-col bg-slate-900/60 dark:bg-black/75 backdrop-blur-xs p-0 sm:p-4 pt-safe pb-safe"
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Dossier patient depuis les rendez-vous"
+            onClick={(e) => e.stopPropagation()}
+            className="mx-auto w-full max-w-7xl flex-1 min-h-0 flex flex-col rounded-none sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-[#EDF2F7] dark:bg-slate-950 shadow-2xl overflow-hidden"
+          >
+            <div className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <span className="inline-flex items-center gap-1.5 rounded-md bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 px-2.5 py-1 text-[11px] font-semibold text-sky-800 dark:text-sky-300">
+                  <FileText className="h-3.5 w-3.5 shrink-0" />
+                  <span>Dossier patient · Vue Agenda</span>
+                </span>
+                {selectedApt && selectedApt.patientId === inlineDossierPatientId && (
+                  <span className="text-[11px] text-slate-600 dark:text-slate-300 truncate">
+                    RDV : <strong className="text-slate-900 dark:text-slate-100">{formatDateFR(selectedApt.date)} à {selectedApt.startTime}</strong> · {selectedApt.actType} ({selectedApt.status})
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {selectedApt &&
+                  selectedApt.patientId === inlineDossierPatientId &&
+                  permissions.canEditAppointments && (
+                    <>
+                      {selectedApt.status === 'En attente' && (
+                        <button
+                          type="button"
+                          disabled={busyAptId === selectedApt.id}
+                          onClick={() => void handleStatusChange(selectedApt, 'Confirmé')}
+                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1.5 text-[11px] font-semibold text-white disabled:opacity-60"
+                        >
+                          <Check className="h-3 w-3" />
+                          <span>Confirmer RDV</span>
+                        </button>
+                      )}
+                      {selectedApt.status !== "Arrivé en salle d'attente" &&
+                        selectedApt.status !== 'Au fauteuil' &&
+                        selectedApt.status !== 'Terminé' && (
+                          <button
+                            type="button"
+                            disabled={busyAptId === selectedApt.id}
+                            onClick={() => void handleStatusChange(selectedApt, "Arrivé en salle d'attente")}
+                            className="inline-flex items-center gap-1 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/60 px-2.5 py-1.5 text-[11px] font-medium text-sky-800 dark:text-sky-200 hover:bg-sky-100 disabled:opacity-60"
+                          >
+                            <UserCheck className="h-3 w-3" />
+                            <span>Arrivé</span>
+                          </button>
+                        )}
+                      {selectedApt.status !== 'Au fauteuil' && selectedApt.status !== 'Terminé' && (
+                        <button
+                          type="button"
+                          disabled={busyAptId === selectedApt.id}
+                          onClick={() => void handleStatusChange(selectedApt, 'Au fauteuil')}
+                          className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/60 px-2.5 py-1.5 text-[11px] font-medium text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 disabled:opacity-60"
+                        >
+                          <CheckCircle2 className="h-3 w-3" />
+                          <span>Au fauteuil</span>
+                        </button>
+                      )}
+                      {selectedApt.status !== 'Terminé' && (
+                        <button
+                          type="button"
+                          disabled={busyAptId === selectedApt.id}
+                          onClick={() => void handleStatusChange(selectedApt, 'Terminé')}
+                          className="rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/60 px-2.5 py-1.5 text-[11px] font-medium text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 disabled:opacity-60"
+                        >
+                          Terminé
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => openEditAppointmentModal(selectedApt)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+                      >
+                        <Pencil className="h-3 w-3" />
+                        <span>Modifier RDV</span>
+                      </button>
+                    </>
+                  )}
+                <button
+                  type="button"
+                  onClick={() => setInlineDossierPatientId(null)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 dark:bg-slate-100 px-3 py-1.5 text-[11px] font-semibold text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  <span>Fermer</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-5">
+              <PatientsView
+                key={inlineDossierPatientId}
+                embeddedPatientId={inlineDossierPatientId}
+                onCloseEmbedded={() => setInlineDossierPatientId(null)}
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
