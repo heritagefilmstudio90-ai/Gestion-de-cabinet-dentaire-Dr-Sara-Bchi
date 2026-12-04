@@ -109,6 +109,7 @@ export const QuickAppointmentModal: React.FC<QuickAppointmentModalProps> = ({
     actualRole,
     staffProfile,
     staffList,
+    patients,
     appointments,
     actsCatalog,
     clinicSettings,
@@ -256,13 +257,15 @@ export const QuickAppointmentModal: React.FC<QuickAppointmentModalProps> = ({
           : prac?.uid || practitionerId || user.uid;
       const effectivePracName = prac?.displayName || 'Dr. Sara Bchi';
 
+      const patientDisplayName =
+        patient.fullName || `${patient.firstName || ''} ${patient.lastName || ''}`.trim();
       const newAptId = generateSafeId('apt');
       await saveRecord(
         'appointments',
         newAptId,
         {
           patientId: patient.id,
-          patientName: `${patient.firstName} ${patient.lastName}`,
+          patientName: patientDisplayName.slice(0, 150),
           patientPhone: patient.phone || '',
           practitionerId: effectivePracId,
           practitionerName: effectivePracName,
@@ -284,7 +287,7 @@ export const QuickAppointmentModal: React.FC<QuickAppointmentModalProps> = ({
       );
 
       showToast(
-        `Rendez-vous confirmé pour ${patient.firstName} ${patient.lastName} le ${formatDateFR(date)} à ${startTime}.`,
+        `Rendez-vous confirmé pour ${patientDisplayName} le ${formatDateFR(date)} à ${startTime}.`,
         'success'
       );
       onClose();
@@ -346,7 +349,7 @@ export const QuickAppointmentModal: React.FC<QuickAppointmentModalProps> = ({
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 px-3.5 py-2.5">
           <div className="min-w-0">
             <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-              {patient.firstName} {patient.lastName}
+              {patient.fullName || `${patient.firstName || ''} ${patient.lastName || ''}`.trim()}
             </p>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums truncate">
               {patient.fileNumber} · {patient.phone} · {patient.insuranceType}
@@ -469,7 +472,19 @@ export const QuickAppointmentModal: React.FC<QuickAppointmentModalProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
               <span>
                 Chevauchement détecté avec{' '}
-                <strong>{conflictingAppointment.patientName}</strong> (
+                <strong>
+                  {(() => {
+                    const conflictPat = patients.find(
+                      (p) => p.id === conflictingAppointment.patientId
+                    );
+                    return conflictPat
+                      ? conflictPat.fullName ||
+                          `${conflictPat.firstName || ''} ${conflictPat.lastName || ''}`.trim() ||
+                          conflictingAppointment.patientName
+                      : conflictingAppointment.patientName;
+                  })()}
+                </strong>{' '}
+                (
                 <span className="font-mono tabular-nums">
                   {conflictingAppointment.startTime}
                 </span>

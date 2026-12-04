@@ -358,6 +358,11 @@ export const ImagingComparePanel: React.FC<ImagingComparePanelProps> = ({
             ref={splitStageRef}
             onPointerDown={(e) => {
               draggingRef.current = true;
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                // Ignore if pointer capture is unsupported
+              }
               updateSplitFromClientX(e.clientX);
             }}
             onPointerMove={(e) => {
@@ -365,10 +370,17 @@ export const ImagingComparePanel: React.FC<ImagingComparePanelProps> = ({
                 updateSplitFromClientX(e.clientX);
               }
             }}
-            onPointerUp={() => {
+            onPointerUp={(e) => {
               draggingRef.current = false;
+              try {
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                }
+              } catch {
+                // Ignore
+              }
             }}
-            onPointerLeave={() => {
+            onPointerCancel={() => {
               draggingRef.current = false;
             }}
             className="relative h-80 w-full overflow-hidden rounded-lg bg-slate-950 border border-slate-800 cursor-ew-resize select-none touch-none"

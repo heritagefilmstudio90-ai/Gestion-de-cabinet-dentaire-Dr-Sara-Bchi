@@ -67,10 +67,28 @@ test('Durcissement HTTP & authentification serveur dans server.ts', () => {
 
 test('Contrat package.json, build scripts et ressources PWA / Multi-plateforme', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  for (const requiredScript of ['dev', 'build', 'start', 'lint', 'verify', 'native:check']) {
+  for (const requiredScript of [
+    'dev',
+    'build',
+    'start',
+    'lint',
+    'verify',
+    'native:check',
+    'native:desktop:mac-m',
+    'native:desktop:mac-universal',
+  ]) {
     assert.ok(pkg.scripts?.[requiredScript], `Script manquant dans package.json : ${requiredScript}`);
   }
   assert.equal(pkg.scripts.start, 'node server.ts');
+
+  const viteCfg = fs.readFileSync(path.join(ROOT, 'vite.config.ts'), 'utf8');
+  assert.match(viteCfg, /globPatterns:\s*\['\*\*\/\*\.\{[^}]*\bcsv\b[^}]*\}'\]/);
+
+  assert.ok(fs.existsSync(path.join(ROOT, 'firebase.json')), 'firebase.json manquant pour hébergement autonome');
+  assert.ok(fs.existsSync(path.join(ROOT, '.firebaserc')), '.firebaserc manquant');
+  const firebaseJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'firebase.json'), 'utf8'));
+  assert.equal(firebaseJson.hosting?.public, 'dist');
+  assert.equal(firebaseJson.firestore?.rules, 'firestore.rules');
 
   for (const asset of ['apple-touch-icon.png', 'icon.svg', 'pwa-192x192.png', 'pwa-512x512.png']) {
     assert.ok(fs.existsSync(path.join(ROOT, 'public', asset)), `Ressource PWA manquante : ${asset}`);

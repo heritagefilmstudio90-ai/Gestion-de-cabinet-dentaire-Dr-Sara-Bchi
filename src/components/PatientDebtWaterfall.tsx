@@ -11,6 +11,11 @@ import {
   Wallet,
 } from 'lucide-react';
 import { formatDateFR, formatMAD } from '../lib/formatters';
+import {
+  buildUnifiedPatientActs,
+  computePatientFinancialSummary,
+  UnifiedPatientAct,
+} from '../lib/patientFinancials';
 import { Invoice, Patient, PatientClinicalAct, Payment } from '../types/dental';
 
 interface PatientDebtWaterfallProps {
@@ -18,6 +23,7 @@ interface PatientDebtWaterfallProps {
   invoices: Invoice[];
   payments: Payment[];
   clinicalActs?: PatientClinicalAct[];
+  unifiedActs?: UnifiedPatientAct[];
   canNavigateFinance?: boolean;
   onNavigateInvoices?: () => void;
   onNavigatePayments?: () => void;
@@ -83,6 +89,7 @@ export const PatientDebtWaterfall: React.FC<PatientDebtWaterfallProps> = ({
   invoices,
   payments,
   clinicalActs = [],
+  unifiedActs,
   canNavigateFinance = false,
   onNavigateInvoices,
   onNavigatePayments,
@@ -95,6 +102,19 @@ export const PatientDebtWaterfall: React.FC<PatientDebtWaterfallProps> = ({
   const patientActs = useMemo(
     () => clinicalActs.filter((a) => a.patientId === patient.id),
     [clinicalActs, patient.id]
+  );
+
+  const effectiveUnifiedActs = useMemo(
+    () =>
+      unifiedActs ??
+      buildUnifiedPatientActs({
+        patient,
+        clinicalNotes: [],
+        csvClinicalActs: patientActs,
+        invoices,
+        payments,
+      }),
+    [unifiedActs, patient, patientActs, invoices, payments]
   );
 
   const cancelledInvoiceIds = useMemo(
@@ -126,91 +146,87 @@ export const PatientDebtWaterfall: React.FC<PatientDebtWaterfallProps> = ({
   const [scopeMode, setScopeMode] = useState<ScopeMode>('patient');
   const effectiveScope: ScopeMode = hasInsuranceActivity ? scopeMode : 'patient';
 
-  const summary = useMemo(() => {
-    const actsTotal = patientActs.reduce((s, a) => s + Number(a.price || 0), 0);
-    const paymentsNet = activePayments
-      .filter((p) => p.payerType === 'Patient')
-      .reduce((s, p) => s + Number(p.amount || 0), 0);
-    const postSnapshotPatientPayments = activePayments
-      .filter((p) => !p.id.startsWith('csv_pay_') && p.payerType === 'Patient')
-      .reduce((s, p) => s + Number(p.amount || 0), 0);
-    const adjustedCsvRemaining =
-      patient.isCsvArchive && patient.remainingDue !== undefined
-        ? Math.max(0, Number(patient.remainingDue) - postSnapshotPatientPayments)
-        : 0;
-
-    if (activeInvoices.length === 0 && (patientActs.length > 0 || activePayments.length > 0 || patient.isCsvArchive)) {
-      const totalBilled = Number(patient.totalBilled ?? actsTotal) || actsTotal;
-      const totalPatientPaid = paymentsNet || patientActs.reduce((s, a) => s + Number(a.receivedAmount || 0), 0);
-      const patientBalanceDue =
-        patient.remainingDue !== undefined
-          ? adjustedCsvRemaining
-          : Math.max(0, totalBilled - totalPatientPaid);
-      return {
-        totalBilled,
-        totalPatientShare: totalBilled,
-        totalInsuranceShare: 0,
-        totalPatientPaid,
-        totalInsurancePaid: 0,
-        patientBalanceDue,
-        insuranceBalanceDue: 0,
-        totalRemainingDue: patientBalanceDue,
-      };
-    }
-
-    const totalBilled = Math.max(
-      activeInvoices.reduce((s, inv) => s + Number(inv.totalAmount || 0), 0),
-      Number(patient.totalBilled || 0)
-    );
-    const totalPatientShare = activeInvoices.reduce(
-      (s, inv) => s + Number(inv.patientShare || 0),
-      0
-    );
-    const totalInsuranceShare = activeInvoices.reduce(
-      (s, inv) => s + Number(inv.insuranceShare || 0),
-      0
-    );
-    const totalPatientPaid = Math.max(
-      activeInvoices.reduce((s, inv) => s + Number(inv.paidAmount || 0), 0),
-      paymentsNet
-    );
-    const totalInsurancePaid = activeInvoices.reduce(
-      (s, inv) => s + Number(inv.insurancePaidAmount || 0),
-      0
-    );
-    const invoiceDue = activeInvoices.reduce(
-      (s, inv) => s + Math.max(0, Number(inv.patientShare || 0) - Number(inv.paidAmount || 0)),
-      0
-    );
-    const patientBalanceDue =
-      patient.isCsvArchive && patient.remainingDue !== undefined
-        ? Math.max(invoiceDue, adjustedCsvRemaining)
-        : invoiceDue;
-    const insuranceBalanceDue = activeInvoices.reduce(
-      (s, inv) =>
-        s + Math.max(0, Number(inv.insuranceShare || 0) - Number(inv.insurancePaidAmount || 0)),
-      0
-    );
-    const totalRemainingDue = Math.max(patientBalanceDue + insuranceBalanceDue, 0);
-
-    return {
-      totalBilled,
-      totalPatientShare: totalPatientShare || totalBilled,
-      totalInsuranceShare,
-      totalPatientPaid,
-      totalInsurancePaid,
-      patientBalanceDue,
-      insuranceBalanceDue,
-      totalRemainingDue,
-    };
-  }, [activeInvoices, activePayments, patient, patientActs]);
+  const summary = useMemo(
+    () =>
+      computePatientFinancialSummary({
+        patient,
+        unifiedActs: effectiveUnifiedActs,
+        invoices,
+        payments,
+      }),
+    [patient, effectiveUnifiedActs, invoices, payments]
+  );
 
   const { steps, ledgerRows } = useMemo(() => {
     const events: LedgerEvent[] = [];
     const invoiceById = new Map<string, Invoice>(activeInvoices.map((inv) => [inv.id, inv]));
+    const linkedActInvoiceIds = new Set<string>();
 
-    // 1) Factures émises (+ dette) ou Actes CSV si aucune facture formalisée
-    if (activeInvoices.length > 0) {
+    // 1) Actes cliniques unifiés (+ dette) + factures autonomes éventuelles
+    if (effectiveUnifiedActs.length > 0) {
+      for (const act of effectiveUnifiedActs) {
+        const linkedInv =
+          act.linkedInvoice && act.linkedInvoice.status !== 'Annulée'
+            ? act.linkedInvoice
+            : null;
+        if (linkedInv) {
+          linkedActInvoiceIds.add(linkedInv.id);
+        }
+        if (Number(act.price || 0) <= 0) continue;
+
+        const insShare =
+          linkedInv && linkedInv.actId === act.id
+            ? Math.min(act.price, Math.max(0, Number(linkedInv.insuranceShare || 0)))
+            : 0;
+        const chargeAmount =
+          effectiveScope === 'patient'
+            ? Math.max(0, act.price - insShare)
+            : act.price;
+
+        events.push({
+          id: `act-${act.id}`,
+          date: act.realizationDate || act.date || '',
+          orderRank: 0,
+          sortKey: act.id,
+          kind: 'charge',
+          reference: linkedInv ? linkedInv.invoiceNumber : act.tooth ? `D.${act.tooth}` : 'ACTE',
+          label: act.actName,
+          detail:
+            effectiveScope === 'patient' && insShare > 0
+              ? `${act.practitionerName} · Brut ${formatMAD(act.price)} (Mutuelle ${formatMAD(insShare)})`
+              : `${act.practitionerName} · Statut : ${act.status}`,
+          delta: chargeAmount,
+          invoiceId: linkedInv?.id,
+        });
+      }
+
+      const standaloneLiveInvoices = activeInvoices.filter(
+        (inv) => !inv.id.startsWith('csv_inv_') && !linkedActInvoiceIds.has(inv.id)
+      );
+      for (const inv of standaloneLiveInvoices) {
+        const chargeAmount =
+          effectiveScope === 'patient'
+            ? Number(inv.patientShare ?? inv.totalAmount ?? 0)
+            : Number(inv.totalAmount || 0);
+        const firstAct = inv.items?.[0]?.actName || 'Soins dentaires';
+        const extraCount = (inv.items?.length || 0) > 1 ? ` (+${inv.items.length - 1})` : '';
+        events.push({
+          id: `inv-${inv.id}`,
+          date: inv.issueDate || '',
+          orderRank: 0,
+          sortKey: toTimestampKey(inv.createdAt) || inv.invoiceNumber || inv.id,
+          kind: 'charge',
+          reference: inv.invoiceNumber,
+          label: `Facture ${inv.invoiceNumber}`,
+          detail:
+            effectiveScope === 'patient' && Number(inv.insuranceShare || 0) > 0
+              ? `${firstAct}${extraCount} · Total ${formatMAD(inv.totalAmount)} (Mutuelle ${formatMAD(inv.insuranceShare)})`
+              : `${firstAct}${extraCount} · Statut : ${inv.status}`,
+          delta: chargeAmount,
+          invoiceId: inv.id,
+        });
+      }
+    } else if (activeInvoices.length > 0) {
       for (const inv of activeInvoices) {
         const chargeAmount =
           effectiveScope === 'patient'
@@ -235,21 +251,6 @@ export const PatientDebtWaterfall: React.FC<PatientDebtWaterfallProps> = ({
           detail,
           delta: chargeAmount,
           invoiceId: inv.id,
-        });
-      }
-    } else {
-      for (const act of patientActs) {
-        if (Number(act.price || 0) <= 0) continue;
-        events.push({
-          id: `act-${act.id}`,
-          date: act.realizationDate || act.date || '',
-          orderRank: 0,
-          sortKey: act.id,
-          kind: 'charge',
-          reference: act.teeth ? `D.${act.teeth}` : 'ACTE',
-          label: act.actName,
-          detail: `${act.practitionerName} · Statut : ${act.status}`,
-          delta: Number(act.price || 0),
         });
       }
     }
@@ -395,7 +396,7 @@ export const PatientDebtWaterfall: React.FC<PatientDebtWaterfallProps> = ({
     }
 
     return { steps: builtSteps, ledgerRows: builtLedger };
-  }, [activeInvoices, activePayments, patientActs, effectiveScope]);
+  }, [activeInvoices, activePayments, effectiveUnifiedActs, effectiveScope]);
 
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
   const activeStep = useMemo(
@@ -568,6 +569,9 @@ export const PatientDebtWaterfall: React.FC<PatientDebtWaterfallProps> = ({
             )}
           </p>
           <p className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+            {effectiveUnifiedActs.length > 0
+              ? `${effectiveUnifiedActs.length} acte${effectiveUnifiedActs.length > 1 ? 's' : ''} · `
+              : ''}
             {activeInvoices.length} facture{activeInvoices.length > 1 ? 's' : ''} active
             {activeInvoices.length > 1 ? 's' : ''}
             {effectiveScope === 'patient' && summary.totalBilled !== summary.totalPatientShare

@@ -201,6 +201,7 @@ export interface PatientImaging {
 export interface ClinicalNote {
   id: string;
   patientId: string;
+  parentActId?: string;
   date: string;
   realizationDate?: string;
   practitionerId: string;

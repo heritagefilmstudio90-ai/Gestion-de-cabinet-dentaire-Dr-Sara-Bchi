@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import { detectNativeCapacitor } from '../lib/capacitorBridge';
+import { detectNativeTauri } from '../lib/smsGateway';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -16,6 +18,8 @@ export function usePWAInstall() {
 
   useEffect(() => {
     const checkStandalone = () =>
+      detectNativeCapacitor() ||
+      detectNativeTauri() ||
       window.matchMedia('(display-mode: standalone)').matches ||
       window.matchMedia('(display-mode: window-controls-overlay)').matches ||
       (window.navigator as unknown as { standalone?: boolean }).standalone === true;

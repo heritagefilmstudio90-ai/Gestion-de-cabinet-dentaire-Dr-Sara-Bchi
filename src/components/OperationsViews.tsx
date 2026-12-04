@@ -45,14 +45,18 @@ import { QuickImagingCaptureModal } from './QuickImagingCaptureModal';
 import {
   clearWebhookDiagnostics,
   clearWhatsAppServerConfig,
+  DEFAULT_STANDALONE_HOSTING_URL,
   DeploymentStatusReport,
   fetchDeploymentStatus,
   fetchSystemHealthWithLatency,
   fetchWebhookDiagnostics,
   GatewayVerificationReport,
+  getConfiguredApiBaseUrl,
+  getRuntimeIndependenceInfo,
   saveWhatsAppServerConfig,
   sendSmsViaGateway,
   sendWhatsAppViaGateway,
+  setConfiguredApiBaseUrl,
   SystemHealthReport,
   testWebhookEndpoint,
   verifyMessagingGateways,
@@ -146,15 +150,30 @@ export const LabOrdersView: React.FC = () => {
 
   const today = todayISO();
 
+  const labPatientById = useMemo(
+    () => new Map(patients.map((p) => [p.id, p])),
+    [patients]
+  );
+
+  const resolveLabPatientName = (patientId: string, fallbackName: string) => {
+    const pat = labPatientById.get(patientId);
+    if (!pat) return fallbackName;
+    return pat.fullName || `${pat.firstName || ''} ${pat.lastName || ''}`.trim() || fallbackName;
+  };
+
   const filteredLabOrders = useMemo(() => {
     const q = labSearch.trim().toLowerCase();
     if (!q) return labOrders;
-    return labOrders.filter((o) =>
-      `${o.orderNumber} ${o.patientName} ${o.patientFileNumber || ''} ${o.practitionerName || ''} ${o.labName} ${o.labPhone || ''} ${o.prosthesisType} ${o.shadeVita || ''} ${o.teeth || ''} ${o.notes || ''} ${o.status}`
+    return labOrders.filter((o) => {
+      const pat = labPatientById.get(o.patientId);
+      const liveName = pat
+        ? pat.fullName || `${pat.firstName || ''} ${pat.lastName || ''}`.trim() || o.patientName
+        : o.patientName;
+      return `${o.orderNumber} ${liveName} ${o.patientName} ${o.patientFileNumber || ''} ${o.practitionerName || ''} ${o.labName} ${o.labPhone || ''} ${o.prosthesisType} ${o.shadeVita || ''} ${o.teeth || ''} ${o.notes || ''} ${o.status}`
         .toLowerCase()
-        .includes(q)
-    );
-  }, [labOrders, labSearch]);
+        .includes(q);
+    });
+  }, [labOrders, labSearch, labPatientById]);
 
   const handleCreateOrder = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -323,15 +342,15 @@ export const LabOrdersView: React.FC = () => {
             Suivi complet des prothèses (Patient, N° P, Praticien, Laboratoire, Tél, Dates envoi/retour/pose, Type, Teinte, Dents, Payé, Statut, Observation)
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+          <div className="relative flex-1 sm:flex-initial min-w-0">
             <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={labSearch}
               onChange={(e) => setLabSearch(e.target.value)}
               placeholder="Patient, N° P, labo, teinte..."
-              className="w-56 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 pl-8 pr-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
+              className="w-full sm:w-56 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 pl-8 pr-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
             />
           </div>
           {permissions.canManageLabOrders && (
@@ -345,9 +364,9 @@ export const LabOrdersView: React.FC = () => {
                 setForm({ ...form, patientId: patients[0]?.id || '', supplierInvoiceRef: '' });
                 setShowModal(true);
               }}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-700"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-700 whitespace-nowrap"
             >
-              <Plus className="h-3.5 w-3.5" />
+              <Plus className="h-3.5 w-3.5 shrink-0" />
               <span>Nouvelle Fiche Prothétique</span>
             </button>
           )}
@@ -404,7 +423,7 @@ export const LabOrdersView: React.FC = () => {
                           className="font-semibold text-sky-700 dark:text-sky-400 hover:underline text-left"
                           title="Ouvrir le dossier patient 360°"
                         >
-                          {o.patientName}
+                          {resolveLabPatientName(o.patientId, o.patientName)}
                         </button>
                         <p className="text-[11px] font-mono text-slate-400">{o.orderNumber}</p>
                       </td>
@@ -546,7 +565,12 @@ export const LabOrdersView: React.FC = () => {
           <div className="my-auto w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">Nouvelle Commande Prothétique</h3>
-              <button type="button" onClick={() => setShowModal(false)} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
+              <button
+                type="button"
+                aria-label="Fermer"
+                onClick={() => setShowModal(false)}
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+              >
                 <X className="h-4 w-4 text-slate-400" />
               </button>
             </div>
@@ -665,19 +689,19 @@ export const LabOrdersView: React.FC = () => {
                 onChange={(e) => setForm({ ...form, notes: e.target.value })}
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 px-3 py-2"
               />
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap-reverse sm:flex-nowrap justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   disabled={savingLabOrder}
                   onClick={() => setShowModal(false)}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   Annuler
                 </button>
                 <button
                   type="submit"
                   disabled={savingLabOrder}
-                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   {savingLabOrder ? 'Création...' : 'Créer la fiche'}
                 </button>
@@ -696,13 +720,14 @@ export const LabOrdersView: React.FC = () => {
                   Modifier la Fiche Prothétique ({editingOrder.orderNumber})
                 </h3>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Patient : {editingOrder.patientName}
+                  Patient : {resolveLabPatientName(editingOrder.patientId, editingOrder.patientName)}
                 </p>
               </div>
               <button
                 type="button"
+                aria-label="Fermer"
                 onClick={() => setEditingOrder(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
                 <X className="h-4 w-4 text-slate-400" />
               </button>
@@ -806,19 +831,19 @@ export const LabOrdersView: React.FC = () => {
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
                 />
               </div>
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap-reverse sm:flex-nowrap justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   disabled={savingEditOrder}
                   onClick={() => setEditingOrder(null)}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   Annuler
                 </button>
                 <button
                   type="submit"
                   disabled={savingEditOrder}
-                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   {savingEditOrder ? 'Enregistrement...' : 'Enregistrer les modifications'}
                 </button>
@@ -834,7 +859,7 @@ export const LabOrdersView: React.FC = () => {
         title="Confirmer la pose de la prothèse"
         message={
           confirmFitOrder
-            ? `Confirmer que le travail prothétique ${confirmFitOrder.orderNumber} (${confirmFitOrder.prosthesisType}) a été posé et validé en bouche pour ${confirmFitOrder.patientName} ?`
+            ? `Confirmer que le travail prothétique ${confirmFitOrder.orderNumber} (${confirmFitOrder.prosthesisType}) a été posé et validé en bouche pour ${resolveLabPatientName(confirmFitOrder.patientId, confirmFitOrder.patientName)} ?`
             : ''
         }
         details={
@@ -888,7 +913,7 @@ export const LabOrdersView: React.FC = () => {
         title="Supprimer cette fiche prothétique"
         message={
           deleteOrderTarget
-            ? `Êtes-vous sûr de vouloir supprimer la fiche ${deleteOrderTarget.orderNumber} (${deleteOrderTarget.prosthesisType} · ${deleteOrderTarget.patientName}) ?`
+            ? `Êtes-vous sûr de vouloir supprimer la fiche ${deleteOrderTarget.orderNumber} (${deleteOrderTarget.prosthesisType} · ${resolveLabPatientName(deleteOrderTarget.patientId, deleteOrderTarget.patientName)}) ?`
             : ''
         }
         confirmLabel="Supprimer définitivement"
@@ -1007,13 +1032,23 @@ export const DocumentsView: React.FC = () => {
 
     setSavingDoc(true);
     try {
+      const activePatientName =
+        activePatient.fullName ||
+        `${activePatient.firstName || ''} ${activePatient.lastName || ''}`.trim() ||
+        'Patient';
+      const formattedFileRef = activePatient.fileNumber
+        ? /^(P\.|PAT-)/i.test(activePatient.fileNumber)
+          ? activePatient.fileNumber
+          : `P.${activePatient.fileNumber}`
+        : undefined;
+
       if (permissions.canCreateMedicalDocs) {
         await saveRecord(
           'medicalDocuments',
           generateSafeId('doc'),
           {
             patientId: activePatient.id,
-            patientName: `${activePatient.firstName} ${activePatient.lastName}`.trim().slice(0, 150),
+            patientName: activePatientName.slice(0, 150),
             practitionerId: user.uid,
             practitionerName: (staffProfile?.displayName || 'Praticien').slice(0, 120),
             docType,
@@ -1044,9 +1079,9 @@ export const DocumentsView: React.FC = () => {
           docType === 'Certificat médical'
             ? `Type : ${certCategory} · Durée : ${certDurationDays} jour(s)`
             : undefined,
-        reference: activePatient.fileNumber ? `P.${activePatient.fileNumber}` : undefined,
+        reference: formattedFileRef,
         date: todayISO(),
-        patientName: `${activePatient.firstName} ${activePatient.lastName}`,
+        patientName: activePatientName,
         patientCin: activePatient.cin,
         patientPhone: activePatient.phone,
         patientInsurance: `${activePatient.insuranceType} (${activePatient.coverageRate}%)`,
@@ -1103,16 +1138,31 @@ export const DocumentsView: React.FC = () => {
     return counts;
   }, [medicalDocuments]);
 
+  const docPatientById = useMemo(
+    () => new Map(patients.map((p) => [p.id, p])),
+    [patients]
+  );
+
+  const resolveDocPatientName = (patientId: string, fallbackName: string) => {
+    const pat = docPatientById.get(patientId);
+    if (!pat) return fallbackName;
+    return pat.fullName || `${pat.firstName || ''} ${pat.lastName || ''}`.trim() || fallbackName;
+  };
+
   const filteredDocuments = useMemo(() => {
     const q = historySearch.trim().toLowerCase();
     return medicalDocuments.filter((d) => {
       if (historyCategory !== 'ALL' && d.docType !== historyCategory) return false;
       if (!q) return true;
-      return `${d.title} ${d.docType} ${d.patientName} ${d.patientFileNumber || ''} ${d.practitionerName || ''} ${d.actsText || ''} ${d.medicationsText || ''} ${d.bodyText || ''} ${d.certificateType || ''} ${d.careSheetFund || ''} ${d.paymentMethod || ''}`
+      const pat = docPatientById.get(d.patientId);
+      const liveName = pat
+        ? pat.fullName || `${pat.firstName || ''} ${pat.lastName || ''}`.trim() || d.patientName
+        : d.patientName;
+      return `${d.title} ${d.docType} ${liveName} ${d.patientName} ${d.patientFileNumber || ''} ${d.practitionerName || ''} ${d.actsText || ''} ${d.medicationsText || ''} ${d.bodyText || ''} ${d.certificateType || ''} ${d.careSheetFund || ''} ${d.paymentMethod || ''}`
         .toLowerCase()
         .includes(q);
     });
-  }, [medicalDocuments, historyCategory, historySearch]);
+  }, [medicalDocuments, historyCategory, historySearch, docPatientById]);
 
   useEffect(() => {
     setDocPage(1);
@@ -1444,7 +1494,7 @@ export const DocumentsView: React.FC = () => {
                         className="font-semibold text-sky-700 dark:text-sky-400 hover:underline"
                         title="Ouvrir le dossier patient 360°"
                       >
-                        {d.patientName}
+                        {resolveDocPatientName(d.patientId, d.patientName)}
                       </button>{' '}
                       · Praticien : <span className="text-slate-700 dark:text-slate-200">{d.practitionerName || '—'}</span>
                     </p>
@@ -1476,7 +1526,7 @@ export const DocumentsView: React.FC = () => {
                               : undefined,
                           reference: d.patientFileNumber ? `P.${d.patientFileNumber}` : pat?.fileNumber,
                           date: d.date,
-                          patientName: d.patientName,
+                          patientName: resolveDocPatientName(d.patientId, d.patientName),
                           patientCin: pat?.cin,
                           patientPhone: pat?.phone,
                           patientInsurance: pat ? `${pat.insuranceType} (${pat.coverageRate}%)` : undefined,
@@ -1652,13 +1702,19 @@ export const DocumentsView: React.FC = () => {
           onEnsurePatientExists={ensureCsvPatientSynced}
           onClose={() => setShowScannerModal(false)}
           onCaptured={(img) => {
-            showToast(`Document "${img.title}" intégré dans le dossier de ${activePatient.firstName} ${activePatient.lastName}.`, 'success');
+            const activeName =
+              activePatient.fullName ||
+              `${activePatient.firstName || ''} ${activePatient.lastName || ''}`.trim();
+            showToast(`Document "${img.title}" intégré dans le dossier de ${activeName}.`, 'success');
           }}
           onOpenImagingTab={() => openPatientFile(activePatient.id)}
           onLogActivity={(detail) => {
+            const activeName =
+              activePatient.fullName ||
+              `${activePatient.firstName || ''} ${activePatient.lastName || ''}`.trim();
             void logActivity({
               category: 'clinique',
-              title: `Document scanné : ${activePatient.firstName} ${activePatient.lastName}`,
+              title: `Document scanné : ${activeName}`,
               detail,
               section: 'documents',
               patientId: activePatient.id,
@@ -1677,13 +1733,14 @@ export const DocumentsView: React.FC = () => {
                   Modifier le document ({editingDoc.docType})
                 </h3>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Patient : {editingDoc.patientName} · {formatDateFR(editingDoc.date)}
+                  Patient : {resolveDocPatientName(editingDoc.patientId, editingDoc.patientName)} · {formatDateFR(editingDoc.date)}
                 </p>
               </div>
               <button
                 type="button"
+                aria-label="Fermer"
                 onClick={() => setEditingDoc(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
                 <X className="h-4 w-4 text-slate-400" />
               </button>
@@ -1801,19 +1858,19 @@ export const DocumentsView: React.FC = () => {
                 />
               </div>
 
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap-reverse sm:flex-nowrap justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   disabled={savingDocEdit}
                   onClick={() => setEditingDoc(null)}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
                 >
                   Annuler
                 </button>
                 <button
                   type="submit"
                   disabled={savingDocEdit}
-                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   {savingDocEdit ? 'Enregistrement...' : 'Enregistrer'}
                 </button>
@@ -1829,7 +1886,7 @@ export const DocumentsView: React.FC = () => {
         title="Supprimer ce document médical"
         message={
           deleteDocTarget
-            ? `Voulez-vous supprimer « ${deleteDocTarget.title} » (${deleteDocTarget.docType}) pour ${deleteDocTarget.patientName} ?`
+            ? `Voulez-vous supprimer « ${deleteDocTarget.title} » (${deleteDocTarget.docType}) pour ${resolveDocPatientName(deleteDocTarget.patientId, deleteDocTarget.patientName)} ?`
             : ''
         }
         confirmLabel="Supprimer définitivement"
@@ -2049,6 +2106,9 @@ export const CashExpensesView: React.FC = () => {
           true
         );
       }
+      setOpeningEdited(false);
+      setCountedEdited(false);
+      setNotesEdited(false);
       setConfirmClosureOpen(false);
       showToast('Clôture journalière de caisse verrouillée.', 'success');
     } catch (err) {
@@ -2100,11 +2160,11 @@ export const CashExpensesView: React.FC = () => {
   return (
     <div className="space-y-5">
       <div className="flex items-center justify-between rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-        <div className="flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800 p-1">
+        <div className="flex sm:inline-flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800 p-1 max-w-full overflow-x-auto scrollbar-none">
           <button
             type="button"
             onClick={() => setTab('cash')}
-            className={`rounded-md px-3.5 py-1.5 text-xs font-medium ${
+            className={`rounded-md px-3.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
               tab === 'cash'
                 ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-sm'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -2116,7 +2176,7 @@ export const CashExpensesView: React.FC = () => {
             <button
               type="button"
               onClick={() => setTab('expenses')}
-              className={`rounded-md px-3.5 py-1.5 text-xs font-medium ${
+              className={`rounded-md px-3.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
                 tab === 'expenses'
                   ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-sm'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -2137,7 +2197,7 @@ export const CashExpensesView: React.FC = () => {
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               Clôture Journalière des Espèces — {formatDateFR(today)}
             </h3>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-slate-600 dark:text-slate-300 mb-1">Fond de caisse initial (MAD)</label>
                 <input
@@ -2378,14 +2438,14 @@ export const CashExpensesView: React.FC = () => {
                   {formatMAD(totalFilteredExpenses)}
                 </span>
               </span>
-              <div className="relative">
+              <div className="relative w-full sm:w-auto">
                 <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={expSearch}
                   onChange={(e) => setExpSearch(e.target.value)}
                   placeholder="Filtrer par libellé, type, fournisseur..."
-                  className="w-60 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 pl-8 pr-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
+                  className="w-full sm:w-60 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 pl-8 pr-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
                 />
               </div>
             </div>
@@ -2556,8 +2616,9 @@ export const CashExpensesView: React.FC = () => {
               </h3>
               <button
                 type="button"
+                aria-label="Fermer"
                 onClick={() => setEditingClosure(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
                 <X className="h-4 w-4 text-slate-400" />
               </button>
@@ -2581,6 +2642,11 @@ export const CashExpensesView: React.FC = () => {
                     },
                     false
                   );
+                  if (editingClosure.id === existingTodayClosure?.id) {
+                    setOpeningEdited(false);
+                    setCountedEdited(false);
+                    setNotesEdited(false);
+                  }
                   setEditingClosure(null);
                   showToast('Clôture mise à jour.', 'success');
                 } catch (err) {
@@ -2625,19 +2691,19 @@ export const CashExpensesView: React.FC = () => {
                 />
                 <span>Clôture verrouillée (décochez pour déverrouiller ou supprimer)</span>
               </label>
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap-reverse sm:flex-nowrap justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   disabled={savingEditClosure}
                   onClick={() => setEditingClosure(null)}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
                 >
                   Annuler
                 </button>
                 <button
                   type="submit"
                   disabled={savingEditClosure}
-                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   {savingEditClosure ? 'Enregistrement...' : 'Enregistrer'}
                 </button>
@@ -2683,8 +2749,9 @@ export const CashExpensesView: React.FC = () => {
               </h3>
               <button
                 type="button"
+                aria-label="Fermer"
                 onClick={() => setEditingExpense(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
                 <X className="h-4 w-4 text-slate-400" />
               </button>
@@ -2815,19 +2882,19 @@ export const CashExpensesView: React.FC = () => {
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono"
                 />
               </div>
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap-reverse sm:flex-nowrap justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   disabled={savingEditExpense}
                   onClick={() => setEditingExpense(null)}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
                 >
                   Annuler
                 </button>
                 <button
                   type="submit"
                   disabled={savingEditExpense}
-                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   {savingEditExpense ? 'Enregistrement...' : 'Enregistrer'}
                 </button>
@@ -2983,7 +3050,11 @@ export const InventoryView: React.FC = () => {
     }
     setBusyItemId(item.id);
     try {
-      const nextQty = Math.max(0, item.quantity + (type === 'Entrée' ? safeDelta : -safeDelta));
+      const effectiveDelta = type === 'Sortie' ? Math.min(safeDelta, item.quantity) : safeDelta;
+      const nextQty = Math.max(
+        0,
+        item.quantity + (type === 'Entrée' ? effectiveDelta : -effectiveDelta)
+      );
       await saveRecord('inventory', item.id, { quantity: nextQty }, false);
       await saveRecord(
         'stockMovements',
@@ -2992,14 +3063,14 @@ export const InventoryView: React.FC = () => {
           itemId: item.id,
           itemName: item.name.slice(0, 150),
           type,
-          quantity: safeDelta,
+          quantity: effectiveDelta,
           reason: (customReason || (type === 'Entrée' ? 'Réception fournisseur' : 'Consommation fauteuil')).trim().slice(0, 200),
           date: todayISO(),
           createdBy: user.uid,
         },
         true
       );
-      showToast(`Stock mis à jour (${type} ${safeDelta} ${item.unit}).`, 'info');
+      showToast(`Stock mis à jour (${type} ${effectiveDelta} ${item.unit}).`, 'info');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erreur lors du mouvement de stock.', 'error');
     } finally {
@@ -3074,7 +3145,8 @@ export const InventoryView: React.FC = () => {
                       <span className="text-emerald-700 dark:text-emerald-400">Nominal</span>
                     )}
                   </td>
-                  <td className="px-4 py-3 text-right space-x-1 whitespace-nowrap">
+                  <td className="px-4 py-3 text-right whitespace-nowrap">
+                    <div className="inline-flex items-center justify-end gap-1">
                     <button
                       type="button"
                       disabled={busyItemId === item.id}
@@ -3112,19 +3184,21 @@ export const InventoryView: React.FC = () => {
                       title="Modifier cet article"
                       className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
                     >
-                      <Pencil className="h-3 w-3" />
+                      <Pencil className="h-3 w-3 shrink-0" />
                       <span>Modifier</span>
                     </button>
                     {actualRole === 'titulaire' && (
                       <button
                         type="button"
                         onClick={() => setDeleteItemTarget(item)}
+                        aria-label="Supprimer cet article"
                         title="Supprimer cet article"
-                        className="inline-flex items-center gap-1 rounded border border-red-200 dark:border-red-900/60 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50"
+                        className="inline-flex items-center justify-center rounded border border-red-200 dark:border-red-900/60 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50"
                       >
                         <Trash2 className="h-3 w-3" />
                       </button>
                     )}
+                    </div>
                   </td>
                 </tr>
               );
@@ -3174,11 +3248,12 @@ export const InventoryView: React.FC = () => {
               </h3>
               <button
                 type="button"
+                aria-label="Fermer"
                 onClick={() => {
                   setShowModal(false);
                   setEditingItem(null);
                 }}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
                 <X className="h-4 w-4 text-slate-400" />
               </button>
@@ -3265,7 +3340,7 @@ export const InventoryView: React.FC = () => {
                   />
                 </div>
               </div>
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap-reverse sm:flex-nowrap justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   disabled={savingItem}
@@ -3273,14 +3348,14 @@ export const InventoryView: React.FC = () => {
                     setShowModal(false);
                     setEditingItem(null);
                   }}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   Annuler
                 </button>
                 <button
                   type="submit"
                   disabled={savingItem}
-                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   {savingItem ? 'Enregistrement...' : 'Enregistrer'}
                 </button>
@@ -3292,15 +3367,16 @@ export const InventoryView: React.FC = () => {
 
       {movementTarget && (
         <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
-          <div className="my-auto w-full max-w-sm rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-xl">
+          <div className="my-auto w-full max-w-sm rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-xl max-h-[90dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 Mouvement de Stock · {movementTarget.name}
               </h3>
               <button
                 type="button"
+                aria-label="Fermer"
                 onClick={() => setMovementTarget(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
                 <X className="h-4 w-4 text-slate-400" />
               </button>
@@ -3354,19 +3430,19 @@ export const InventoryView: React.FC = () => {
                 onChange={(e) => setMovementForm({ ...movementForm, reason: e.target.value })}
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2"
               />
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap-reverse sm:flex-nowrap justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   disabled={savingMovement}
                   onClick={() => setMovementTarget(null)}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 font-medium text-slate-700 dark:text-slate-200"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
                 >
                   Annuler
                 </button>
                 <button
                   type="submit"
                   disabled={savingMovement}
-                  className="rounded-lg bg-sky-600 px-3.5 py-1.5 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-sky-600 px-3.5 py-1.5 font-medium text-white hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   {savingMovement ? 'Validation...' : 'Confirmer le mouvement'}
                 </button>
@@ -3683,7 +3759,7 @@ export const StaffView: React.FC = () => {
                 className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 px-3 py-2 font-mono"
               />
               <div className="relative flex items-center md:col-span-2 gap-1.5">
-                <div className="relative flex-1">
+                <div className="relative flex-1 min-w-0">
                   <input
                     required
                     minLength={6}
@@ -3691,13 +3767,13 @@ export const StaffView: React.FC = () => {
                     placeholder="Mot de passe (min. 6 car.)"
                     value={accountForm.password}
                     onChange={(e) => setAccountForm({ ...accountForm, password: e.target.value })}
-                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 pl-3 pr-8 py-2 font-mono"
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 pl-3 pr-10 py-2 font-mono"
                   />
                   <button
                     type="button"
                     onClick={() => setShowCreatePassword((prev) => !prev)}
                     aria-label={showCreatePassword ? 'Masquer' : 'Afficher'}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                    className="min-h-[32px] min-w-[32px] flex items-center justify-center absolute right-1 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
                   >
                     {showCreatePassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                   </button>
@@ -3850,13 +3926,13 @@ export const StaffView: React.FC = () => {
               placeholder="Nouveau mot de passe (min. 6 car.)"
               value={ownPassword}
               onChange={(e) => setOwnPasswordInput(e.target.value)}
-              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 pl-3 pr-9 py-2"
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 pl-3 pr-10 py-2"
             />
             <button
               type="button"
               onClick={() => setShowOwnPassword((prev) => !prev)}
               aria-label={showOwnPassword ? 'Masquer' : 'Afficher'}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              className="min-h-[32px] min-w-[32px] flex items-center justify-center absolute right-1 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
             >
               {showOwnPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
             </button>
@@ -4042,8 +4118,9 @@ export const StaffView: React.FC = () => {
               </h3>
               <button
                 type="button"
+                aria-label="Fermer"
                 onClick={() => setEditingMember(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
                 <X className="h-4 w-4 text-slate-400" />
               </button>
@@ -4130,19 +4207,19 @@ export const StaffView: React.FC = () => {
                   </div>
                 )}
               </div>
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap-reverse sm:flex-nowrap justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   disabled={savingEditMember}
                   onClick={() => setEditingMember(null)}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
                 >
                   Annuler
                 </button>
                 <button
                   type="submit"
                   disabled={savingEditMember}
-                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   {savingEditMember ? 'Enregistrement...' : 'Enregistrer'}
                 </button>
@@ -4279,8 +4356,13 @@ export const SettingsView: React.FC = () => {
     latencyMs: number;
     error?: string;
   } | null>(null);
+  const [customApiBaseInput, setCustomApiBaseInput] = useState<string>(() => getConfiguredApiBaseUrl());
+  const [runtimeIndependence, setRuntimeIndependence] = useState(() =>
+    getRuntimeIndependenceInfo()
+  );
   const [testPatientId, setTestPatientId] = useState<string>('');
   const [testPhone, setTestPhone] = useState<string>(clinicSettings?.phone || '+212603710593');
+  const [testPhoneEdited, setTestPhoneEdited] = useState(false);
   const [testResult, setTestResult] = useState<{
     channel: 'SMS' | 'WhatsApp' | 'Appel';
     phone: string;
@@ -4364,6 +4446,11 @@ export const SettingsView: React.FC = () => {
     );
   }, [systemHealth?.whatsappGateway?.phoneNumberId]);
 
+  useEffect(() => {
+    if (!clinicSettings?.phone || testPatientId || testPhoneEdited) return;
+    setTestPhone(clinicSettings.phone);
+  }, [clinicSettings?.phone, testPatientId, testPhoneEdited]);
+
   const phoneIdLooksLikePhoneNumber = useMemo(() => {
     const val = form.whatsappPhoneNumberId.trim();
     if (!val) return false;
@@ -4392,7 +4479,8 @@ export const SettingsView: React.FC = () => {
   );
 
   const selectedTestPatientName = selectedTestPatient
-    ? `${selectedTestPatient.firstName} ${selectedTestPatient.lastName}`.trim()
+    ? selectedTestPatient.fullName ||
+      `${selectedTestPatient.firstName || ''} ${selectedTestPatient.lastName || ''}`.trim()
     : '';
 
   const smsPreview = useMemo(
@@ -4573,6 +4661,10 @@ export const SettingsView: React.FC = () => {
     const pat = patients.find((p) => p.id === patientId);
     if (pat?.phone) {
       setTestPhone(pat.phone);
+      setTestPhoneEdited(true);
+    } else if (!patientId) {
+      setTestPhoneEdited(false);
+      setTestPhone(clinicSettings?.phone || '+212603710593');
     }
   };
 
@@ -5095,15 +5187,23 @@ export const SettingsView: React.FC = () => {
                   className={`font-semibold tabular-nums ${
                     systemHealth?.ok
                       ? 'text-emerald-700 dark:text-emerald-400'
+                      : runtimeIndependence.isStandaloneHost
+                      ? 'text-sky-700 dark:text-sky-400'
                       : 'text-red-700 dark:text-red-400'
                   }`}
                 >
                   {systemHealth?.ok
                     ? `Connectée (${backendLatencyMs ?? '—'} ms)`
+                    : runtimeIndependence.isStandaloneHost
+                    ? 'Mode autonome sans backend'
                     : backendError || 'Hors ligne'}
                 </p>
                 <p className="text-[10px] text-slate-500 dark:text-slate-400 font-mono truncate">
-                  Mode : {systemHealth?.mode || 'inconnu'} · Port API actif
+                  {systemHealth?.ok
+                    ? `Mode : ${systemHealth.mode} · Port API actif`
+                    : runtimeIndependence.isStandaloneHost
+                    ? 'SMS natif & WhatsApp wa.me actifs'
+                    : `Mode : ${systemHealth?.mode || 'inconnu'}`}
                 </p>
               </div>
 
@@ -5139,6 +5239,8 @@ export const SettingsView: React.FC = () => {
                   className={`font-semibold tabular-nums ${
                     deploymentStatus?.isSharedLive
                       ? 'text-emerald-700 dark:text-emerald-400'
+                      : runtimeIndependence.isStandaloneHost
+                      ? 'text-sky-700 dark:text-sky-400'
                       : 'text-amber-700 dark:text-amber-400'
                   }`}
                 >
@@ -5146,6 +5248,10 @@ export const SettingsView: React.FC = () => {
                     ? `Publiée (HTTP ${deploymentStatus.sharedHttpStatus ?? 200})`
                     : deploymentStatus?.redirectedToAuth
                     ? `Protégée Auth (HTTP ${deploymentStatus.sharedHttpStatus ?? 302})`
+                    : runtimeIndependence.isEmbeddedNative
+                    ? 'App native embarquée'
+                    : runtimeIndependence.isStandaloneHost
+                    ? 'Hébergement autonome'
                     : 'Aperçu privé ais-dev'}
                 </p>
                 <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
@@ -5153,17 +5259,21 @@ export const SettingsView: React.FC = () => {
                     ? 'Accessible pour Meta & Twilio'
                     : deploymentStatus?.redirectedToAuth
                     ? 'Accès Google requis (Meta bloqué)'
-                    : 'Publiez via Share pour Meta Cloud'}
+                    : runtimeIndependence.isStandaloneHost
+                    ? 'Ajoutez une URL Cloud Run si besoin Meta API'
+                    : 'Publiez ou déployez sur Firebase Hosting'}
                 </p>
               </div>
 
               <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3 space-y-1">
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
                   <Smartphone className="h-3.5 w-3.5 shrink-0" />
-                  <span>Rendu Mobile &amp; Safe-Area</span>
+                  <span>Rendu Plateforme &amp; Safe-Area</span>
                 </p>
                 <p className="font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-                  {mobileDiagnostics.isNativeCapacitor
+                  {runtimeIndependence.runtimeKind === 'tauri'
+                    ? 'Desktop Natif Tauri'
+                    : mobileDiagnostics.isNativeCapacitor
                     ? `Capacitor ${mobileDiagnostics.platform.toUpperCase()}`
                     : mobileDiagnostics.isStandalonePwa
                     ? 'PWA Standalone'
@@ -5231,6 +5341,77 @@ export const SettingsView: React.FC = () => {
                 </p>
               </div>
             )}
+
+            <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/60 dark:bg-emerald-950/25 p-3.5 space-y-2.5 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-semibold text-emerald-950 dark:text-emerald-200">
+                  <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span>Indépendance Google AI Studio &amp; Serveur API autonome</span>
+                </div>
+                <span className="rounded border border-emerald-300 dark:border-emerald-700 bg-white/80 dark:bg-slate-900 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 dark:text-emerald-300">
+                  {runtimeIndependence.runtimeKind === 'tauri'
+                    ? 'Desktop Natif Tauri (Autonome)'
+                    : runtimeIndependence.runtimeKind === 'capacitor'
+                    ? 'Mobile Natif Capacitor (Autonome)'
+                    : runtimeIndependence.isAiStudioHost
+                    ? 'Aperçu AI Studio (Firestore direct actif)'
+                    : 'Hébergement Web Autonome (Hors AI Studio)'}
+                </span>
+              </div>
+              <p className="text-emerald-900 dark:text-emerald-200/90 leading-relaxed">
+                Les dossiers patients, rendez-vous, odontogrammes, factures et paiements dialoguent directement avec Firebase (<code>{firebaseConfig.projectId}</code>) et le cache hors ligne IndexedDB (100 Mo). <strong>Le logiciel continue à fonctionner même si Google AI Studio est fermé</strong> dès lors qu’il est déployé sur{' '}
+                <code>{DEFAULT_STANDALONE_HOSTING_URL}</code> ou installé via Tauri (Windows / Mac M) / Capacitor (iOS / Android).
+              </p>
+              <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-end pt-1">
+                <div className="flex-1 min-w-0">
+                  <label className="block font-medium text-emerald-950 dark:text-emerald-200 mb-1">
+                    URL Serveur API Backend autonome optionnel (Twilio / Meta Cloud sur Cloud Run ou VPS)
+                  </label>
+                  <input
+                    type="url"
+                    value={customApiBaseInput}
+                    onChange={(e) => setCustomApiBaseInput(e.target.value)}
+                    placeholder="https://votre-serveur-cabinet.run.app (laisser vide = mode autonome)"
+                    className="w-full rounded-lg border border-emerald-200 dark:border-emerald-800 bg-white dark:bg-slate-900 px-3 py-1.5 font-mono text-[11px] text-slate-800 dark:text-slate-100"
+                  />
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const saved = setConfiguredApiBaseUrl(customApiBaseInput);
+                      setCustomApiBaseInput(saved);
+                      setRuntimeIndependence(getRuntimeIndependenceInfo());
+                      void runFullDiagnostics(true);
+                      showToast(
+                        saved
+                          ? `Serveur API autonome enregistré : ${saved}`
+                          : 'Mode client autonome activé (aucun serveur externe requis).',
+                        'success'
+                      );
+                    }}
+                    className="rounded-lg bg-emerald-700 hover:bg-emerald-800 px-3 py-1.5 min-h-[34px] text-[11px] font-semibold text-white whitespace-nowrap"
+                  >
+                    Enregistrer URL API
+                  </button>
+                  {customApiBaseInput && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfiguredApiBaseUrl('');
+                        setCustomApiBaseInput('');
+                        setRuntimeIndependence(getRuntimeIndependenceInfo());
+                        void runFullDiagnostics(true);
+                        showToast('URL API personnalisée réinitialisée.', 'info');
+                      }}
+                      className="rounded-lg border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 min-h-[34px] text-[11px] font-medium text-emerald-900 dark:text-emerald-200 hover:bg-emerald-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                    >
+                      Effacer
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
           </div>
 
           {/* 2. Testeur manuel de l'URL Webhook Twilio / WhatsApp */}
@@ -5949,13 +6130,14 @@ export const SettingsView: React.FC = () => {
                           ? 'Laisser vide pour conserver le jeton actif'
                           : 'Collez votre jeton Meta (EAGl...)'
                       }
-                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 pl-3 pr-9 py-2 font-mono text-xs"
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 pl-3 pr-10 py-2 font-mono text-xs"
                     />
                     <button
                       type="button"
                       onClick={() => setShowMetaToken((v) => !v)}
+                      aria-label={showMetaToken ? 'Masquer le jeton' : 'Afficher la saisie'}
                       title={showMetaToken ? 'Masquer le jeton' : 'Afficher la saisie'}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                      className="min-h-[32px] min-w-[32px] flex items-center justify-center absolute right-1 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
                     >
                       {showMetaToken ? (
                         <EyeOff className="h-3.5 w-3.5" />
@@ -6360,11 +6542,15 @@ export const SettingsView: React.FC = () => {
                     className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-xs"
                   >
                     <option value="">Patient Test (Kenza El Fassi)</option>
-                    {patients.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.firstName} {p.lastName} {p.phone ? `(${p.phone})` : ''}
-                      </option>
-                    ))}
+                    {patients.map((p) => {
+                      const pName =
+                        p.fullName || `${p.firstName || ''} ${p.lastName || ''}`.trim();
+                      return (
+                        <option key={p.id} value={p.id}>
+                          {pName} {p.phone ? `(${p.phone})` : ''}
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
 
@@ -6375,7 +6561,10 @@ export const SettingsView: React.FC = () => {
                   <input
                     type="tel"
                     value={testPhone}
-                    onChange={(e) => setTestPhone(e.target.value)}
+                    onChange={(e) => {
+                      setTestPhoneEdited(true);
+                      setTestPhone(e.target.value);
+                    }}
                     placeholder="+212 6XX XX XX XX"
                     className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono text-xs"
                   />

@@ -11,9 +11,12 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "verify": "npm run lint && npx eslint . && npx eslint firestore.rules && node scripts/smoke-check.mjs && python3 scripts/verify_clinic_integrity.py",
+    "deploy:hosting": "vite build && firebase deploy --only hosting,firestore:rules",
     "native:check": "node native-packaging/scripts/package-native.mjs --check",
     "native:icons": "node native-packaging/scripts/prepare-icons.mjs",
     "native:desktop": "bash native-packaging/scripts/build-desktop.sh",
+    "native:desktop:mac-m": "bash native-packaging/scripts/build-desktop.sh --mac-m",
+    "native:desktop:mac-universal": "bash native-packaging/scripts/build-desktop.sh --mac-universal",
     "native:desktop:win": "powershell -ExecutionPolicy Bypass -File native-packaging/scripts/build-desktop.ps1",
     "native:mobile": "bash native-packaging/scripts/build-mobile.sh",
     "native:mobile:win": "powershell -ExecutionPolicy Bypass -File native-packaging/scripts/build-mobile.ps1"

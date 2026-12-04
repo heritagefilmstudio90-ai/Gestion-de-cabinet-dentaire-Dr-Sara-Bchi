@@ -9,6 +9,7 @@ import {
   setSWUpdateRunner,
 } from './lib/swUpdateStore';
 import {detectNativeCapacitor, initCapacitorPlugins} from './lib/capacitorBridge';
+import {detectNativeTauri} from './lib/smsGateway';
 
 const SW_UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000;
 const SW_VISIBILITY_THROTTLE_MS = 60 * 1000;
@@ -130,9 +131,9 @@ function clearDevServiceWorkers() {
   }
 }
 
-const isNativeCapacitor = detectNativeCapacitor();
+const isEmbeddedNativeApp = detectNativeCapacitor() || detectNativeTauri();
 
-if (!isNativeCapacitor) {
+if (!isEmbeddedNativeApp) {
   initServiceWorkerLifecycle();
 } else {
   clearDevServiceWorkers();

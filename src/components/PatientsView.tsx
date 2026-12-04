@@ -10,6 +10,7 @@ import {
   Clock,
   Contrast,
   Copy,
+  CornerDownRight,
   CreditCard,
   Download,
   FileText,
@@ -36,6 +37,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   query,
   serverTimestamp,
   setDoc,
@@ -62,13 +64,36 @@ import {
 } from '../lib/formatters';
 import { compressFileToSafeDataUrl } from '../lib/imageCompression';
 import {
+  buildHierarchicalActRows,
+  canAssignParentAct,
+  getEligibleParentActs,
+} from '../lib/clinicalActsHierarchy';
+import {
+  computePaymentReconciliation,
+  validatePaymentEditAmount,
+} from '../lib/paymentReconciliation';
+import {
+  buildUnifiedPatientActs,
+  computePatientFinancialSummary,
+} from '../lib/patientFinancials';
+import {
+  computeDirectoryPaymentStats,
+  filterDirectoryPatients,
+  getPatientAgeFromBirthDate as getPatientAge,
+  PatientAgeGroupFilter,
+  PaymentStatusFilter,
+  resolvePatientPaymentStatus,
+} from '../lib/patientDirectoryFilters';
+import {
   fetchWhatsAppMessageStatuses,
   type WhatsAppMessageStatusesResponse,
 } from '../lib/smsGateway';
 import {
+  buildTelUri,
   buildWhatsAppUrl,
   formatSentDateTimeFR,
   stripRecallAppointmentTag,
+  triggerExternalActionLink,
 } from '../lib/smsReminders';
 import {
   canAccessSection,
@@ -81,6 +106,7 @@ import {
   MedicalDocument,
   Patient,
   PatientImaging,
+  Payment,
   PaymentMethod,
   Recall,
   ToothRecord,
@@ -95,42 +121,6 @@ import { PatientDebtWaterfall } from './PatientDebtWaterfall';
 import { QuickImagingCaptureModal } from './QuickImagingCaptureModal';
 import { ConfirmActionModal } from './ConfirmActionModal';
 import { AccessDeniedView } from './AccessDeniedView';
-
-function getPatientAge(birthDate?: string): number | null {
-  if (!birthDate) return null;
-  const trimmed = birthDate.trim();
-  if (!trimmed) return null;
-  let year = 0;
-  let month = 1;
-  let day = 1;
-
-  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(trimmed);
-  const frMatch = /^(\d{2})\/(\d{2})\/(\d{4})/.exec(trimmed);
-  if (isoMatch) {
-    year = Number(isoMatch[1]);
-    month = Number(isoMatch[2]);
-    day = Number(isoMatch[3]);
-  } else if (frMatch) {
-    day = Number(frMatch[1]);
-    month = Number(frMatch[2]);
-    year = Number(frMatch[3]);
-  } else {
-    const dt = new Date(trimmed);
-    if (Number.isNaN(dt.getTime())) return null;
-    year = dt.getFullYear();
-    month = dt.getMonth() + 1;
-    day = dt.getDate();
-  }
-
-  if (year < 1900 || year > new Date().getFullYear()) return null;
-  const today = new Date();
-  let age = today.getFullYear() - year;
-  const monthDiff = today.getMonth() + 1 - month;
-  if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < day)) {
-    age -= 1;
-  }
-  return age >= 0 ? age : null;
-}
 
 export interface PatientsViewProps {
   embeddedPatientId?: string | null;
@@ -165,6 +155,9 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
     ensureCsvInvoiceSynced,
     upsertCsvClinicalActOverride,
     markCsvClinicalActDeleted,
+    setPatientClinicalNotes,
+    touchPatientUpdatedAt,
+    patientFinancialsByPatient,
     saveRecord,
     removeRecord,
     incrementCounter,
@@ -179,7 +172,9 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
 
   const [searchQuery, setSearchQuery] = useState('');
   const [insuranceFilter, setInsuranceFilter] = useState<string>('all');
-  const [ageGroupFilter, setAgeGroupFilter] = useState<'all' | 'under18' | '18to60' | 'over60' | 'unknown'>('all');
+  const [ageGroupFilter, setAgeGroupFilter] = useState<PatientAgeGroupFilter>('all');
+  const [paymentStatusFilter, setPaymentStatusFilter] = useState<PaymentStatusFilter>('all');
+  const [callingPatientId, setCallingPatientId] = useState<string | null>(null);
   const [page, setPage] = useState(1);
   const PAGE_SIZE = 50;
   const [activeTab, setActiveTab] = useState<
@@ -244,6 +239,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
   const [editingActSource, setEditingActSource] = useState<'note' | 'csv' | null>(null);
   const [editingActCreatedBy, setEditingActCreatedBy] = useState<string>('');
   const [noteForm, setNoteForm] = useState({
+    parentActId: '',
     date: todayISO(),
     realizationDate: todayISO(),
     tooth: '',
@@ -268,6 +264,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
     tooth: string;
     price: number;
     linkedInvoiceNumber?: string;
+    subActsCount?: number;
   } | null>(null);
   const [deletingAct, setDeletingAct] = useState(false);
   const [payActTarget, setPayActTarget] = useState<{
@@ -303,6 +300,21 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
     printReceiptAfter: false,
   });
   const [savingActPayment, setSavingActPayment] = useState(false);
+  const [editingPatientPayment, setEditingPatientPayment] = useState<Payment | null>(null);
+  const [editPatientPayForm, setEditPatientPayForm] = useState({
+    amount: 0,
+    method: 'Espèces' as PaymentMethod,
+    payerType: 'Patient' as 'Patient' | 'Mutuelle',
+    isAdvance: false,
+    date: todayISO(),
+    chequeNumber: '',
+    bankName: '',
+    chequeDepositDate: '',
+    notes: '',
+  });
+  const [savingPatientPaymentEdit, setSavingPatientPaymentEdit] = useState(false);
+  const [confirmDeletePatientPayment, setConfirmDeletePatientPayment] = useState<Payment | null>(null);
+  const [deletingPatientPayment, setDeletingPatientPayment] = useState(false);
 
   // Imaging & scanned documents state
   const [selectedImage, setSelectedImage] = useState<PatientImaging | null>(null);
@@ -463,6 +475,8 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
     setAnnotateTargetImage(null);
     setEditImagingTarget(null);
     setDeleteImagingTarget(null);
+    setEditingPatientPayment(null);
+    setConfirmDeletePatientPayment(null);
     if (!selectedPatientIdValue) {
       setImagingList([]);
       setClinicalNotes([]);
@@ -497,18 +511,24 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
         ),
         (snap) => {
           markCollectionSyncHealthy(`patients/${selectedPatientIdValue}/clinicalNotes`);
-          setClinicalNotes(
-            snap.docs
-              .map((d) => ({ id: d.id, ...(d.data() as Omit<ClinicalNote, 'id'>) }))
-              .sort((a, b) => b.date.localeCompare(a.date))
-          );
+          const sortedNotes = snap.docs
+            .map((d) => ({ id: d.id, ...(d.data() as Omit<ClinicalNote, 'id'>) }))
+            .sort((a, b) => b.date.localeCompare(a.date));
+          setClinicalNotes(sortedNotes);
+          setPatientClinicalNotes(selectedPatientIdValue, sortedNotes);
         },
         `patients/${selectedPatientIdValue}/clinicalNotes`
       )
     );
 
     return () => unsubs.forEach((u) => u());
-  }, [selectedPatientIdValue, permissions.canUploadImaging, permissions.canEditOdontogramAndNotes]);
+  }, [
+    selectedPatientIdValue,
+    permissions.canAccessImaging,
+    permissions.canUploadImaging,
+    permissions.canEditOdontogramAndNotes,
+    setPatientClinicalNotes,
+  ]);
 
   useEffect(() => {
     if (
@@ -520,27 +540,56 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
     }
   }, [activeTab, permissions.canAccessImaging, permissions.canViewFinancialTotals, permissions.canManageRecalls]);
 
-  const filteredPatients = useMemo(() => {
-    return patients.filter((p) => {
-      if (insuranceFilter !== 'all' && p.insuranceType !== insuranceFilter) return false;
-      if (ageGroupFilter !== 'all') {
-        const age = getPatientAge(p.birthDate);
-        if (ageGroupFilter === 'under18' && (age === null || age >= 18)) return false;
-        if (ageGroupFilter === '18to60' && (age === null || age < 18 || age > 60)) return false;
-        if (ageGroupFilter === 'over60' && (age === null || age <= 60)) return false;
-        if (ageGroupFilter === 'unknown' && age !== null) return false;
-      }
-      if (searchQuery.trim()) {
-        const hay = `${p.fullName || ''} ${p.firstName} ${p.lastName} ${p.fileNumber} ${p.phone} ${p.cin || ''} ${p.insuranceNumber || ''} ${p.referralSource || ''} ${p.gender || ''}`;
-        if (!matchesSearchTokens(hay, searchQuery)) return false;
-      }
-      return true;
-    });
-  }, [patients, searchQuery, insuranceFilter, ageGroupFilter]);
+  useEffect(() => {
+    if (!permissions.canViewFinancialTotals && paymentStatusFilter !== 'all') {
+      setPaymentStatusFilter('all');
+    }
+  }, [permissions.canViewFinancialTotals, paymentStatusFilter]);
+
+  const directoryPaymentStats = useMemo(() => {
+    if (!permissions.canViewFinancialTotals) {
+      return { totalCount: patients.length, unpaidCount: 0, paidCount: 0, totalPatientBalanceDue: 0 };
+    }
+    return computeDirectoryPaymentStats(patients, patientFinancialsByPatient);
+  }, [patients, patientFinancialsByPatient, permissions.canViewFinancialTotals]);
+
+  const filteredPatients = useMemo(
+    () =>
+      filterDirectoryPatients(
+        patients,
+        {
+          searchQuery,
+          insuranceFilter,
+          ageGroupFilter,
+          paymentStatusFilter,
+          canViewFinancialTotals: permissions.canViewFinancialTotals,
+        },
+        patientFinancialsByPatient
+      ),
+    [
+      patients,
+      searchQuery,
+      insuranceFilter,
+      ageGroupFilter,
+      paymentStatusFilter,
+      permissions.canViewFinancialTotals,
+      patientFinancialsByPatient,
+    ]
+  );
+
+  const filteredUnpaidBalanceTotal = useMemo(() => {
+    if (!permissions.canViewFinancialTotals) return 0;
+    let sum = 0;
+    for (const p of filteredPatients) {
+      const st = resolvePatientPaymentStatus(p, patientFinancialsByPatient);
+      if (st.isUnpaid) sum += st.patientBalanceDue;
+    }
+    return Math.round(sum * 100) / 100;
+  }, [filteredPatients, patientFinancialsByPatient, permissions.canViewFinancialTotals]);
 
   useEffect(() => {
     setPage(1);
-  }, [searchQuery, insuranceFilter, ageGroupFilter]);
+  }, [searchQuery, insuranceFilter, ageGroupFilter, paymentStatusFilter]);
 
   const totalPages = Math.max(1, Math.ceil(filteredPatients.length / PAGE_SIZE));
   const paginatedPatients = useMemo(() => {
@@ -906,6 +955,14 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
     const safeRealizationDate = (noteForm.realizationDate || '').trim().slice(0, 30);
     const safeStatus: 'En attente' | 'En cours' | 'Fini' =
       noteForm.status === 'Fini' || noteForm.status === 'En cours' ? noteForm.status : 'En attente';
+    const safeParentActId = (noteForm.parentActId || '').trim().slice(0, 128);
+    if (safeParentActId && !canAssignParentAct(safeParentActId, editingActId, unifiedPatientActs)) {
+      showToast(
+        'Impossible de rattacher cet acte en sous-acte de la ligne sélectionnée (hiérarchie invalide).',
+        'error'
+      );
+      return;
+    }
     const targetPracId =
       actualRole === 'titulaire' && noteForm.practitionerId
         ? noteForm.practitionerId
@@ -932,6 +989,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
 
         if (editingActSource === 'note') {
           const updatePayload: Record<string, unknown> = {
+            parentActId: safeParentActId,
             date: safeDate,
             realizationDate: safeRealizationDate,
             tooth: toothField,
@@ -954,6 +1012,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
           const preservedReceived = existingUnified?.receivedAmount || 0;
           await setDoc(noteRef, {
             patientId: selectedPatient.id,
+            parentActId: safeParentActId,
             date: safeDate,
             realizationDate: safeRealizationDate,
             practitionerId: targetPracId,
@@ -992,6 +1051,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
             isCsvArchive: true,
           });
         }
+        void touchPatientUpdatedAt(selectedPatient.id);
 
         // Sync single-act linked invoice if editable by Titulaire
         if (
@@ -1054,6 +1114,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
           const noteId = generateSafeId('note');
           batch.set(doc(db, 'patients', selectedPatient.id, 'clinicalNotes', noteId), {
             patientId: selectedPatient.id,
+            parentActId: safeParentActId,
             date: safeDate,
             realizationDate: safeRealizationDate,
             practitionerId: targetPracId,
@@ -1073,16 +1134,20 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
           });
         });
         await batch.commit();
+        void touchPatientUpdatedAt(selectedPatient.id);
         void logActivity({
           category: 'clinique',
-          title: `${parsedTeeth.length} actes cliniques ajoutés : ${selectedPatient.firstName} ${selectedPatient.lastName}`,
+          title: `${parsedTeeth.length} ${safeParentActId ? 'sous-actes cliniques ajoutés' : 'actes cliniques ajoutés'} : ${selectedPatient.firstName} ${selectedPatient.lastName}`,
           detail: `${safeActName} · Dents ${parsedTeeth.join(', ')}`,
           section: 'patients',
           patientId: selectedPatient.id,
         });
         setShowNoteModal(false);
         setSplitActPerTooth(false);
-        showToast(`${parsedTeeth.length} actes cliniques ajoutés au dossier.`, 'success');
+        showToast(
+          `${parsedTeeth.length} ${safeParentActId ? 'sous-actes cliniques ajoutés' : 'actes cliniques ajoutés'} au dossier.`,
+          'success'
+        );
         return;
       }
 
@@ -1101,6 +1166,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
 
       await setDoc(doc(db, 'patients', selectedPatient.id, 'clinicalNotes', noteId), {
         patientId: selectedPatient.id,
+        parentActId: safeParentActId,
         date: safeDate,
         realizationDate: safeRealizationDate,
         practitionerId: targetPracId,
@@ -1118,16 +1184,20 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
         createdBy: user.uid,
         createdAt: serverTimestamp(),
       });
+      void touchPatientUpdatedAt(selectedPatient.id);
       void logActivity({
         category: 'clinique',
-        title: `Acte clinique ajouté : ${selectedPatient.firstName} ${selectedPatient.lastName}`,
+        title: `${safeParentActId ? 'Sous-acte clinique ajouté' : 'Acte clinique ajouté'} : ${selectedPatient.firstName} ${selectedPatient.lastName}`,
         detail: `${safeActName}${rawTooth ? ` · Dent ${rawTooth}` : ''}`,
         section: 'patients',
         patientId: selectedPatient.id,
       });
       setShowNoteModal(false);
       setSplitActPerTooth(false);
-      showToast('Acte clinique ajouté au dossier.', 'success');
+      showToast(
+        safeParentActId ? 'Sous-acte clinique ajouté au dossier.' : 'Acte clinique ajouté au dossier.',
+        'success'
+      );
     } catch (error) {
       showToast(
         error instanceof Error ? error.message : "Impossible d'enregistrer l'acte clinique.",
@@ -1334,104 +1404,14 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
 
   const unifiedPatientActs = useMemo(() => {
     if (!selectedPatient) return [];
-    const activePatInvoices = patientInvoices.filter((inv) => inv.status !== 'Annulée');
-
-    const resolveLinkage = (actId: string, noteInvoiceId?: string, baseReceived = 0, price = 0) => {
-      const linkedInvoice =
-        activePatInvoices.find(
-          (inv) => (noteInvoiceId && inv.id === noteInvoiceId) || inv.actId === actId
-        ) || null;
-      const directPaysSum = patientPayments
-        .filter((p) => p.actIdRef === actId || (linkedInvoice ? p.invoiceId === linkedInvoice.id : false))
-        .reduce((s, p) => s + Number(p.amount || 0), 0);
-      const invPaidSum = linkedInvoice
-        ? Number(linkedInvoice.paidAmount || 0) + Number(linkedInvoice.insurancePaidAmount || 0)
-        : 0;
-      const receivedAmount = Math.max(0, baseReceived, directPaysSum, invPaidSum);
-      const remainingAmount = Math.max(0, price - receivedAmount);
-      return { linkedInvoice, receivedAmount, remainingAmount };
-    };
-
-    const patientLabel =
-      selectedPatient.fullName || `${selectedPatient.firstName} ${selectedPatient.lastName}`.trim();
-
-    const fromNotes = clinicalNotes.map((n) => {
-      const price = Math.max(0, Number(n.amount || 0));
-      const { linkedInvoice, receivedAmount, remainingAmount } = resolveLinkage(
-        n.id,
-        n.invoiceId,
-        Number(n.paidAmount || 0),
-        price
-      );
-      const billed = Boolean(n.billed || linkedInvoice);
-      const computedStatus =
-        n.status ||
-        (billed && remainingAmount <= 0 && price > 0 ? 'Fini' : billed ? 'En cours' : 'En attente');
-      return {
-        id: n.id,
-        source: 'note' as const,
-        isCsvOrigin: n.id.startsWith('csv_act_'),
-        patientId: n.patientId,
-        patientFileNumber: selectedPatient.fileNumber,
-        patientName: patientLabel,
-        date: n.date || '',
-        realizationDate: n.realizationDate || '',
-        practitionerId: n.practitionerId,
-        practitionerName: n.practitionerName,
-        tooth: n.tooth || '',
-        faces: n.faces || '',
-        actCode: n.actCode || '',
-        actName: n.actName,
-        materials: n.materials || '',
-        report: n.report || '',
-        price,
-        receivedAmount,
-        remainingAmount,
-        status: computedStatus,
-        billed,
-        linkedInvoice,
-        createdBy: n.createdBy,
-      };
+    return buildUnifiedPatientActs({
+      patient: selectedPatient,
+      clinicalNotes,
+      csvClinicalActs: visiblePatientCsvActs,
+      invoices: patientInvoices,
+      payments: patientPayments,
+      fallbackPractitionerId: user?.uid || '',
     });
-
-    const fromCsv = visiblePatientCsvActs.map((act) => {
-      const price = Math.max(0, Number(act.price || 0));
-      const { linkedInvoice, receivedAmount, remainingAmount } = resolveLinkage(
-        act.id,
-        undefined,
-        Number(act.receivedAmount || 0),
-        price
-      );
-      return {
-        id: act.id,
-        source: 'csv' as const,
-        isCsvOrigin: true,
-        patientId: act.patientId,
-        patientFileNumber: act.patientFileNumber || selectedPatient.fileNumber,
-        patientName: act.patientName || patientLabel,
-        date: act.date || '',
-        realizationDate: act.realizationDate || '',
-        practitionerId: act.practitionerId,
-        practitionerName: act.practitionerName,
-        tooth: act.teeth || '',
-        faces: '',
-        actCode: '',
-        actName: act.actName,
-        materials: '',
-        report: '',
-        price,
-        receivedAmount,
-        remainingAmount,
-        status: act.status || 'En attente',
-        billed: Boolean(linkedInvoice),
-        linkedInvoice,
-        createdBy: act.practitionerId || user?.uid || '',
-      };
-    });
-
-    return [...fromNotes, ...fromCsv].sort((a, b) =>
-      (b.date || b.realizationDate || '').localeCompare(a.date || a.realizationDate || '')
-    );
   }, [selectedPatient, clinicalNotes, visiblePatientCsvActs, patientInvoices, patientPayments, user]);
 
   const filteredPatientActs = useMemo(() => {
@@ -1447,39 +1427,47 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
     });
   }, [unifiedPatientActs, actsSearch, actsFilter]);
 
-  const patientActsTotals = useMemo(
-    () =>
-      unifiedPatientActs.reduce(
-        (acc, a) => ({
-          price: acc.price + a.price,
-          received: acc.received + a.receivedAmount,
-          remaining: acc.remaining + a.remainingAmount,
-        }),
-        { price: 0, received: 0, remaining: 0 }
-      ),
-    [unifiedPatientActs]
+  const hierarchicalPatientActs = useMemo(
+    () => buildHierarchicalActRows(filteredPatientActs, unifiedPatientActs),
+    [filteredPatientActs, unifiedPatientActs]
   );
 
-  const invoiceDue = useMemo(
-    () =>
-      patientInvoices
-        .filter((i) => i.status !== 'Annulée')
-        .reduce((sum, i) => sum + Math.max(0, i.patientShare - i.paidAmount), 0),
-    [patientInvoices]
+  const eligibleParentActs = useMemo(
+    () => getEligibleParentActs(editingActId, unifiedPatientActs),
+    [editingActId, unifiedPatientActs]
   );
-  const patientBalanceDue = useMemo(() => {
-    if (!selectedPatient?.isCsvArchive || selectedPatient.remainingDue === undefined) {
-      return invoiceDue;
-    }
-    const postSnapshotPatientPayments = patientPayments
-      .filter((p) => !p.id.startsWith('csv_pay_') && p.payerType === 'Patient')
-      .reduce((sum, p) => sum + Number(p.amount || 0), 0);
-    const adjustedCsvDue = Math.max(
-      0,
-      Number(selectedPatient.remainingDue) - postSnapshotPatientPayments
-    );
-    return Math.max(invoiceDue, adjustedCsvDue);
-  }, [selectedPatient, invoiceDue, patientPayments]);
+
+  const editingActHasChildren = useMemo(
+    () =>
+      Boolean(
+        editingActId &&
+          unifiedPatientActs.some((a) => (a.parentActId || '').trim() === editingActId)
+      ),
+    [editingActId, unifiedPatientActs]
+  );
+
+  const patientFinancialSummary = useMemo(() => {
+    if (!selectedPatient) return null;
+    return computePatientFinancialSummary({
+      patient: selectedPatient,
+      unifiedActs: unifiedPatientActs,
+      invoices: patientInvoices,
+      payments: patientPayments,
+    });
+  }, [selectedPatient, unifiedPatientActs, patientInvoices, patientPayments]);
+
+  const patientActsTotals = useMemo(
+    () => ({
+      price: patientFinancialSummary?.actsTotal ?? 0,
+      received: patientFinancialSummary?.actsReceived ?? 0,
+      remaining: patientFinancialSummary?.actsRemaining ?? 0,
+    }),
+    [patientFinancialSummary]
+  );
+
+  const patientBalanceDue = patientFinancialSummary?.patientBalanceDue ?? 0;
+  const patientInsuranceDue = patientFinancialSummary?.insuranceBalanceDue ?? 0;
+  const patientTotalBilled = patientFinancialSummary?.totalBilled ?? 0;
 
   const patientReminderHistory = useMemo(() => {
     if (!selectedPatient) return [];
@@ -1790,6 +1778,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
     setEditingActCreatedBy(act.createdBy);
     setSplitActPerTooth(false);
     setNoteForm({
+      parentActId: act.parentActId || '',
       date: act.date || todayISO(),
       realizationDate: act.realizationDate || act.date || todayISO(),
       tooth: act.tooth || '',
@@ -1802,6 +1791,31 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
       status:
         act.status === 'Fini' || act.status === 'En cours' ? act.status : 'En attente',
       practitionerId: act.practitionerId || user?.uid || '',
+    });
+    setShowNoteModal(true);
+  };
+
+  const openAddSubActModal = (parentAct: UnifiedActRow) => {
+    if (!selectedPatient) return;
+    const defaultAct = actsCatalog[0];
+    setEditingActId(null);
+    setEditingActSource(null);
+    setEditingActCreatedBy('');
+    setSplitActPerTooth(false);
+    setNoteForm({
+      parentActId: parentAct.id,
+      date: todayISO(),
+      realizationDate: todayISO(),
+      tooth: parentAct.tooth || '',
+      faces: '',
+      actName: defaultAct?.name || 'Consultation & Bilan complet',
+      actCode: defaultAct?.code || 'C01',
+      materials: '',
+      report: '',
+      amount: defaultAct?.defaultPrice || 300,
+      status: 'En attente',
+      practitionerId:
+        parentAct.practitionerId || user?.uid || selectedPatient.assignedPractitionerId || '',
     });
     setShowNoteModal(true);
   };
@@ -1848,6 +1862,24 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
     if (!selectedPatient || !deleteActTarget || deletingAct) return;
     setDeletingAct(true);
     try {
+      const childNotesToDetach = clinicalNotes.filter(
+        (n) =>
+          (n.parentActId || '') === deleteActTarget.id &&
+          (actualRole === 'titulaire' ||
+            (actualRole === 'collaborateur' &&
+              (n.createdBy === user?.uid ||
+                selectedPatient.assignedPractitionerId === user?.uid)))
+      );
+      if (childNotesToDetach.length > 0) {
+        await Promise.all(
+          childNotesToDetach.map((child) =>
+            updateDoc(doc(db, 'patients', selectedPatient.id, 'clinicalNotes', child.id), {
+              parentActId: '',
+              updatedAt: serverTimestamp(),
+            })
+          )
+        );
+      }
       if (deleteActTarget.source === 'note') {
         await deleteDoc(
           doc(db, 'patients', selectedPatient.id, 'clinicalNotes', deleteActTarget.id)
@@ -1855,6 +1887,9 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
       }
       if (deleteActTarget.isCsvOrigin) {
         markCsvClinicalActDeleted(deleteActTarget.id);
+      }
+      if (deleteActTarget.source === 'note' || childNotesToDetach.length > 0) {
+        void touchPatientUpdatedAt(selectedPatient.id);
       }
       void logActivity({
         category: 'clinique',
@@ -1944,6 +1979,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
           isCsvArchive: true,
         });
       }
+      void touchPatientUpdatedAt(selectedPatient.id);
       setConfirmFinishActTarget(null);
       showToast('Acte confirmé comme terminé (Fini).', 'success');
     } catch (err) {
@@ -2086,6 +2122,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
           isCsvArchive: true,
         });
       }
+      void touchPatientUpdatedAt(selectedPatient.id);
 
       showToast(`Facture ${invoiceNumber} créée et prête à imprimer.`, 'success');
       setPrintableDoc({
@@ -2343,6 +2380,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
           isCsvArchive: true,
         });
       }
+      void touchPatientUpdatedAt(selectedPatient.id);
 
       const shouldPrint = forcePrintReceipt || actPayForm.printReceiptAfter;
       const receiptSubtitle = `${payActTarget.actCode ? `${payActTarget.actCode} — ` : ''}${payActTarget.actName}${payActTarget.tooth ? ` (Dent #${payActTarget.tooth})` : ''}`;
@@ -2379,6 +2417,358 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
       );
     } finally {
       setSavingActPayment(false);
+    }
+  };
+
+  const openEditPatientPaymentModal = (pay: Payment) => {
+    if (!permissions.canCreateInvoicesAndPayments) return;
+    setPayActTarget(null);
+    setEditingPatientPayment(pay);
+    setEditPatientPayForm({
+      amount: Number(pay.amount || 0),
+      method: pay.method || 'Espèces',
+      payerType: pay.payerType === 'Mutuelle' ? 'Mutuelle' : 'Patient',
+      isAdvance: Boolean(pay.isAdvance),
+      date: pay.date || todayISO(),
+      chequeNumber: pay.chequeNumber || '',
+      bankName: pay.bankName || '',
+      chequeDepositDate: pay.chequeDepositDate || '',
+      notes: pay.notes || '',
+    });
+  };
+
+  const printPatientPaymentReceipt = (pay: Payment) => {
+    if (!selectedPatient) return;
+    const linkedInv = invoices.find((i) => i.id === pay.invoiceId);
+    const linkedPrac = staffList.find(
+      (s) => s.uid === pay.practitionerId || s.id === pay.practitionerId
+    );
+    setPrintableDoc({
+      kind: 'receipt',
+      title: 'Reçu de Paiement',
+      subtitle: pay.actName ? `${pay.actCode ? `${pay.actCode} — ` : ''}${pay.actName}` : undefined,
+      reference: pay.receiptNumber,
+      date: pay.date || todayISO(),
+      patientName:
+        pay.patientName ||
+        selectedPatient.fullName ||
+        `${selectedPatient.firstName} ${selectedPatient.lastName}`.trim(),
+      patientCin: selectedPatient.cin,
+      patientPhone: selectedPatient.phone,
+      patientInsurance: `${selectedPatient.insuranceType} (${selectedPatient.coverageRate}%)`,
+      patientInsuranceNumber: selectedPatient.insuranceNumber,
+      practitionerName:
+        pay.practitionerName ||
+        linkedInv?.practitionerName ||
+        linkedPrac?.displayName ||
+        staffProfile?.displayName ||
+        clinicSettings?.clinicName ||
+        'Praticien',
+      totalAmount: pay.actFees && pay.actFees > 0 ? pay.actFees : pay.amount,
+      paidAmount: pay.amount,
+      paymentMethod: `${pay.rawMethod || pay.method}${pay.chequeNumber ? ` N° ${pay.chequeNumber}` : ''}`,
+      bodyText: pay.notes || 'Paiement reçu avec remerciements.',
+    });
+  };
+
+  const handleSaveEditPatientPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (
+      !selectedPatient ||
+      !user ||
+      !editingPatientPayment ||
+      !permissions.canCreateInvoicesAndPayments ||
+      savingPatientPaymentEdit
+    ) {
+      return;
+    }
+
+    const amt = Number(editPatientPayForm.amount);
+    const validationError = validatePaymentEditAmount(amt, Number(editingPatientPayment.amount || 0));
+    if (validationError) {
+      showToast(validationError, 'error');
+      return;
+    }
+
+    setSavingPatientPaymentEdit(true);
+    try {
+      await ensureCsvPatientSynced(selectedPatient.id);
+
+      const linkedInv =
+        patientInvoices.find((inv) => inv.id === editingPatientPayment.invoiceId) ||
+        (editingPatientPayment.invoiceId?.startsWith('csv_inv_ref_')
+          ? patientInvoices.find((inv) => inv.status !== 'Annulée')
+          : undefined) ||
+        null;
+
+      const linkedUnifiedAct = editingPatientPayment.actIdRef
+        ? unifiedPatientActs.find((a) => a.id === editingPatientPayment.actIdRef) || null
+        : null;
+
+      const linkedPlan = linkedInv?.planId
+        ? treatmentPlans.find((pl) => pl.id === linkedInv.planId) || null
+        : null;
+
+      const reconciliation = computePaymentReconciliation({
+        oldPayment: editingPatientPayment,
+        input: {
+          ...editPatientPayForm,
+          amount: amt,
+        },
+        linkedInvoice: linkedInv,
+        linkedAct: linkedUnifiedAct
+          ? {
+              id: linkedUnifiedAct.id,
+              price: linkedUnifiedAct.price,
+              receivedAmount: linkedUnifiedAct.receivedAmount,
+              status: linkedUnifiedAct.status,
+              source: linkedUnifiedAct.source,
+            }
+          : null,
+        linkedPlanStatus: linkedPlan?.status || null,
+        fallbackDate: todayISO(),
+      });
+
+      await saveRecord('payments', editingPatientPayment.id, reconciliation.paymentPatch, false);
+
+      if (linkedInv && reconciliation.invoicePatch) {
+        if (linkedInv.id.startsWith('csv_inv_') && !linkedInv.id.startsWith('csv_inv_auto_')) {
+          await ensureCsvInvoiceSynced(linkedInv.id);
+        }
+        await saveRecord('invoices', linkedInv.id, reconciliation.invoicePatch, false);
+      }
+
+      if (linkedPlan && reconciliation.nextPlanStatus) {
+        await saveRecord('treatmentPlans', linkedPlan.id, { status: reconciliation.nextPlanStatus }, false);
+      }
+
+      if (
+        editingPatientPayment.actIdRef &&
+        reconciliation.nextActReceived !== null &&
+        reconciliation.nextActRemaining !== null
+      ) {
+        const noteRef = doc(
+          db,
+          'patients',
+          selectedPatient.id,
+          'clinicalNotes',
+          editingPatientPayment.actIdRef
+        );
+        const noteSnap = await getDoc(noteRef);
+        const nextActStatus = reconciliation.nextActStatus || 'En cours';
+
+        if (noteSnap.exists()) {
+          await updateDoc(noteRef, {
+            paidAmount: reconciliation.nextActReceived,
+            status: nextActStatus,
+            billed: Boolean(linkedInv || reconciliation.nextActReceived > 0),
+            ...(linkedInv ? { invoiceId: linkedInv.id } : {}),
+            updatedAt: serverTimestamp(),
+          });
+        } else if (linkedUnifiedAct && linkedUnifiedAct.isCsvOrigin) {
+          const patName = (
+            selectedPatient.fullName ||
+            `${selectedPatient.firstName} ${selectedPatient.lastName}`.trim()
+          ).slice(0, 150);
+          const pracId =
+            staffList.some((s) => s.uid === linkedUnifiedAct.practitionerId)
+              ? linkedUnifiedAct.practitionerId
+              : selectedPatient.assignedPractitionerId || user.uid;
+          const pracName = (
+            linkedUnifiedAct.practitionerName ||
+            staffList.find((s) => s.uid === pracId)?.displayName ||
+            staffProfile?.displayName ||
+            'Praticien'
+          ).slice(0, 120);
+          await setDoc(noteRef, {
+            patientId: selectedPatient.id,
+            date: (linkedUnifiedAct.date || todayISO()).slice(0, 30),
+            realizationDate: (linkedUnifiedAct.realizationDate || todayISO()).slice(0, 30),
+            practitionerId: pracId,
+            practitionerName: pracName,
+            tooth: (linkedUnifiedAct.tooth || '').slice(0, 20),
+            faces: (linkedUnifiedAct.faces || '').slice(0, 30),
+            actCode: (linkedUnifiedAct.actCode || '').slice(0, 30),
+            actName: linkedUnifiedAct.actName.slice(0, 150) || 'Acte clinique',
+            materials: (linkedUnifiedAct.materials || '').slice(0, 200),
+            report: (linkedUnifiedAct.report || '').slice(0, 1000),
+            amount: Math.max(0, linkedUnifiedAct.price),
+            status: nextActStatus,
+            paidAmount: reconciliation.nextActReceived,
+            invoiceId: linkedInv?.id || '',
+            billed: Boolean(linkedInv || reconciliation.nextActReceived > 0),
+            createdBy: user.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        if (linkedUnifiedAct && linkedUnifiedAct.isCsvOrigin) {
+          const patName = (
+            selectedPatient.fullName ||
+            `${selectedPatient.firstName} ${selectedPatient.lastName}`.trim()
+          ).slice(0, 150);
+          upsertCsvClinicalActOverride({
+            id: linkedUnifiedAct.id,
+            date: linkedUnifiedAct.date || todayISO(),
+            realizationDate: linkedUnifiedAct.realizationDate || todayISO(),
+            patientId: selectedPatient.id,
+            patientFileNumber: selectedPatient.fileNumber,
+            patientName: patName,
+            actName: linkedUnifiedAct.actName,
+            teeth: linkedUnifiedAct.tooth,
+            price: linkedUnifiedAct.price,
+            receivedAmount: reconciliation.nextActReceived,
+            remainingAmount: reconciliation.nextActRemaining,
+            practitionerId: linkedUnifiedAct.practitionerId,
+            practitionerName: linkedUnifiedAct.practitionerName,
+            status: nextActStatus,
+            isCsvArchive: true,
+          });
+        }
+      }
+      void touchPatientUpdatedAt(selectedPatient.id);
+
+      const closedId = editingPatientPayment.receiptNumber;
+      setEditingPatientPayment(null);
+      showToast(`Paiement ${closedId} mis à jour et soldes recalculés.`, 'success');
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Erreur lors de la modification du paiement.',
+        'error'
+      );
+    } finally {
+      setSavingPatientPaymentEdit(false);
+    }
+  };
+
+  const handleConfirmDeletePatientPayment = async () => {
+    if (
+      !selectedPatient ||
+      !confirmDeletePatientPayment ||
+      actualRole !== 'titulaire' ||
+      deletingPatientPayment
+    ) {
+      return;
+    }
+
+    const pay = confirmDeletePatientPayment;
+    setDeletingPatientPayment(true);
+    try {
+      await removeRecord('payments', pay.id);
+
+      const linkedInv =
+        patientInvoices.find((inv) => inv.id === pay.invoiceId) ||
+        (pay.invoiceId?.startsWith('csv_inv_ref_')
+          ? patientInvoices.find((inv) => inv.status !== 'Annulée')
+          : undefined) ||
+        null;
+
+      if (linkedInv) {
+        if (linkedInv.id.startsWith('csv_inv_') && !linkedInv.id.startsWith('csv_inv_auto_')) {
+          await ensureCsvInvoiceSynced(linkedInv.id);
+        }
+        const amt = Number(pay.amount || 0);
+        const nextPaid =
+          pay.payerType === 'Mutuelle'
+            ? Number(linkedInv.paidAmount || 0)
+            : Math.max(0, Number(linkedInv.paidAmount || 0) - amt);
+        const nextInsPaid =
+          pay.payerType === 'Mutuelle'
+            ? Math.max(0, Number(linkedInv.insurancePaidAmount || 0) - amt)
+            : Number(linkedInv.insurancePaidAmount || 0);
+        const totalPaidOverall = nextPaid + nextInsPaid;
+        const invTotal = Math.max(0, Number(linkedInv.totalAmount || 0));
+        const nextStatus: InvoiceStatus =
+          linkedInv.status === 'Annulée'
+            ? 'Annulée'
+            : invTotal > 0 && totalPaidOverall >= invTotal - 0.01
+            ? 'Payée'
+            : totalPaidOverall > 0.01
+            ? 'Partiellement payée'
+            : 'Émise';
+        await saveRecord(
+          'invoices',
+          linkedInv.id,
+          {
+            paidAmount: nextPaid,
+            insurancePaidAmount: nextInsPaid,
+            status: nextStatus,
+          },
+          false
+        );
+        if (linkedInv.planId && nextStatus !== 'Payée') {
+          const linkedPlan = treatmentPlans.find((pl) => pl.id === linkedInv.planId);
+          if (linkedPlan && linkedPlan.status === 'Terminé') {
+            await saveRecord('treatmentPlans', linkedPlan.id, { status: 'En cours' }, false);
+          }
+        }
+      }
+
+      if (pay.actIdRef) {
+        const linkedUnifiedAct = unifiedPatientActs.find((a) => a.id === pay.actIdRef) || null;
+        const nextNotePaid = Math.max(
+          0,
+          (linkedUnifiedAct ? linkedUnifiedAct.receivedAmount : 0) - Number(pay.amount || 0)
+        );
+        const nextActStatus: 'En attente' | 'En cours' | 'Fini' =
+          linkedUnifiedAct && linkedUnifiedAct.price > 0 && nextNotePaid >= linkedUnifiedAct.price - 0.01
+            ? 'Fini'
+            : nextNotePaid > 0.01
+            ? 'En cours'
+            : linkedUnifiedAct?.status === 'Fini'
+            ? 'En cours'
+            : (linkedUnifiedAct?.status as 'En attente' | 'En cours' | 'Fini') || 'En attente';
+
+        try {
+          const noteRef = doc(db, 'patients', selectedPatient.id, 'clinicalNotes', pay.actIdRef);
+          const noteSnap = await getDoc(noteRef);
+          if (noteSnap.exists()) {
+            await updateDoc(noteRef, {
+              paidAmount: nextNotePaid,
+              status: nextActStatus,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        } catch {
+          // Ignore if actIdRef does not correspond to a clinicalNotes document
+        }
+
+        if (linkedUnifiedAct && linkedUnifiedAct.isCsvOrigin) {
+          const patName = (
+            selectedPatient.fullName ||
+            `${selectedPatient.firstName} ${selectedPatient.lastName}`.trim()
+          ).slice(0, 150);
+          upsertCsvClinicalActOverride({
+            id: linkedUnifiedAct.id,
+            date: linkedUnifiedAct.date || todayISO(),
+            realizationDate: linkedUnifiedAct.realizationDate || todayISO(),
+            patientId: selectedPatient.id,
+            patientFileNumber: selectedPatient.fileNumber,
+            patientName: patName,
+            actName: linkedUnifiedAct.actName,
+            teeth: linkedUnifiedAct.tooth,
+            price: linkedUnifiedAct.price,
+            receivedAmount: nextNotePaid,
+            remainingAmount: Math.max(0, linkedUnifiedAct.price - nextNotePaid),
+            practitionerId: linkedUnifiedAct.practitionerId,
+            practitionerName: linkedUnifiedAct.practitionerName,
+            status: nextActStatus,
+            isCsvArchive: true,
+          });
+        }
+      }
+      void touchPatientUpdatedAt(selectedPatient.id);
+
+      setConfirmDeletePatientPayment(null);
+      showToast(`Encaissement ${pay.receiptNumber} supprimé et soldes recalculés.`, 'info');
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Erreur lors de la suppression du paiement.',
+        'error'
+      );
+    } finally {
+      setDeletingPatientPayment(false);
     }
   };
 
@@ -2498,6 +2888,40 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
     return <AccessDeniedView sectionLabel="Patients" />;
   }
 
+  const handleCallDirectoryPatient = async (
+    e: React.MouseEvent,
+    patient: Patient
+  ) => {
+    e.stopPropagation();
+    const telUri = buildTelUri(patient.phone);
+    if (!telUri) {
+      showToast('Aucun numéro de téléphone valide enregistré pour ce patient.', 'error');
+      return;
+    }
+    const patientLabel =
+      patient.fullName || `${patient.firstName} ${patient.lastName}`.trim() || 'Patient';
+    if (!permissions.canManageRecalls) {
+      triggerExternalActionLink(telUri, false);
+      showToast(`Appel initié vers ${patientLabel} (${patient.phone}).`, 'info');
+      return;
+    }
+    if (callingPatientId) return;
+    setCallingPatientId(patient.id);
+    try {
+      const ok = await contactPatientDirect(patient, 'Appel');
+      if (ok) {
+        showToast(`Appel initié vers ${patientLabel} (${patient.phone}) et journalisé.`, 'info');
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Impossible de lancer l'appel vers ce patient.",
+        'error'
+      );
+    } finally {
+      setCallingPatientId(null);
+    }
+  };
+
   if (!selectedPatient) {
     if (isEmbedded) {
       return null;
@@ -2505,73 +2929,135 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
     return (
       <div className="space-y-5">
         {/* Directory Search & Filters */}
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <div className="flex flex-wrap items-center gap-3 w-full sm:flex-1">
-            <div className="relative w-full sm:flex-1 sm:min-w-[240px] sm:max-w-md">
-              <Search className="h-4 w-4 text-slate-400 dark:text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Recherche instantanée : Nom, N° Dossier, Téléphone, CIN..."
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 pl-9 pr-3 py-2 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:bg-white dark:focus:bg-slate-800 focus:border-sky-500 focus:outline-none"
-              />
+        <div className="space-y-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3 w-full sm:flex-1">
+              <div className="relative w-full sm:flex-1 sm:min-w-[240px] sm:max-w-md">
+                <Search className="h-4 w-4 text-slate-400 dark:text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Recherche instantanée : Nom, N° Dossier, Téléphone, CIN..."
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 pl-9 pr-3 py-2 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:bg-white dark:focus:bg-slate-800 focus:border-sky-500 focus:outline-none"
+                />
+              </div>
+
+              <select
+                aria-label="Filtrer par couverture médicale"
+                value={insuranceFilter}
+                onChange={(e) => setInsuranceFilter(e.target.value)}
+                className="w-full sm:w-auto min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-700 dark:text-slate-200"
+              >
+                <option value="all">Toutes couvertures (AMO / CNSS / CNOPS)</option>
+                <option value="AMO">AMO</option>
+                <option value="CNSS">CNSS</option>
+                <option value="CNOPS">CNOPS</option>
+                <option value="Mutuelle Privée">Mutuelle Privée</option>
+                <option value="Aucune">Sans mutuelle</option>
+              </select>
+
+              <select
+                aria-label="Filtrer par tranche d'âge"
+                value={ageGroupFilter}
+                onChange={(e) =>
+                  setAgeGroupFilter(e.target.value as PatientAgeGroupFilter)
+                }
+                className="w-full sm:w-auto min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-700 dark:text-slate-200"
+              >
+                <option value="all">Toutes tranches d&apos;âge</option>
+                <option value="under18">&lt; 18 ans (Enfants / Ados)</option>
+                <option value="18to60">18 – 60 ans (Adultes)</option>
+                <option value="over60">&gt; 60 ans (Seniors)</option>
+                <option value="unknown">Âge non renseigné</option>
+              </select>
             </div>
 
-            <select
-              aria-label="Filtrer par couverture médicale"
-              value={insuranceFilter}
-              onChange={(e) => setInsuranceFilter(e.target.value)}
-              className="w-full sm:w-auto min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-700 dark:text-slate-200"
-            >
-              <option value="all">Toutes couvertures (AMO / CNSS / CNOPS)</option>
-              <option value="AMO">AMO</option>
-              <option value="CNSS">CNSS</option>
-              <option value="CNOPS">CNOPS</option>
-              <option value="Mutuelle Privée">Mutuelle Privée</option>
-              <option value="Aucune">Sans mutuelle</option>
-            </select>
-
-            <select
-              aria-label="Filtrer par tranche d'âge"
-              value={ageGroupFilter}
-              onChange={(e) =>
-                setAgeGroupFilter(
-                  e.target.value as 'all' | 'under18' | '18to60' | 'over60' | 'unknown'
-                )
-              }
-              className="w-full sm:w-auto min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-700 dark:text-slate-200"
-            >
-              <option value="all">Toutes tranches d&apos;âge</option>
-              <option value="under18">&lt; 18 ans (Enfants / Ados)</option>
-              <option value="18to60">18 – 60 ans (Adultes)</option>
-              <option value="over60">&gt; 60 ans (Seniors)</option>
-              <option value="unknown">Âge non renseigné</option>
-            </select>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-            <button
-              type="button"
-              onClick={() => handleExportPatientsCsv(patients)}
-              disabled={patients.length === 0}
-              title="Exporter la liste complète des patients au format CSV"
-              className="flex-1 sm:flex-initial min-h-[42px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>Exporter CSV</span>
-            </button>
-            {permissions.canEditPatientsIdentity && (
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
               <button
                 type="button"
-                onClick={openNewPatientModal}
-                className="flex-1 sm:flex-initial min-h-[42px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-700 transition-colors whitespace-nowrap"
+                onClick={() => handleExportPatientsCsv(patients)}
+                disabled={patients.length === 0}
+                title="Exporter la liste complète des patients au format CSV"
+                className="flex-1 sm:flex-initial min-h-[42px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
               >
-                <Plus className="h-3.5 w-3.5" />
-                <span>Nouveau Patient</span>
+                <Download className="h-3.5 w-3.5" />
+                <span>Exporter CSV</span>
               </button>
-            )}
+              {permissions.canEditPatientsIdentity && (
+                <button
+                  type="button"
+                  onClick={openNewPatientModal}
+                  className="flex-1 sm:flex-initial min-h-[42px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-700 transition-colors whitespace-nowrap"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Nouveau Patient</span>
+                </button>
+              )}
+            </div>
           </div>
+
+          {permissions.canViewFinancialTotals && (
+            <div className="flex flex-wrap items-center justify-between gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div
+                role="group"
+                aria-label="Filtrer par statut de paiement"
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                <button
+                  type="button"
+                  onClick={() => setPaymentStatusFilter('all')}
+                  aria-pressed={paymentStatusFilter === 'all'}
+                  className={`min-h-[36px] sm:min-h-0 inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                    paymentStatusFilter === 'all'
+                      ? 'border-sky-600 bg-sky-600 text-white'
+                      : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  <span>Tous les patients</span>
+                  <span className="font-mono text-[11px] opacity-85">({directoryPaymentStats.totalCount})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPaymentStatusFilter('unpaid')}
+                  aria-pressed={paymentStatusFilter === 'unpaid'}
+                  className={`min-h-[36px] sm:min-h-0 inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                    paymentStatusFilter === 'unpaid'
+                      ? 'border-rose-600 bg-rose-600 text-white'
+                      : 'border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/40'
+                  }`}
+                >
+                  <Clock className="h-3.5 w-3.5 shrink-0" />
+                  <span>Paiement non terminé</span>
+                  <span className="font-mono text-[11px] opacity-90">({directoryPaymentStats.unpaidCount})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPaymentStatusFilter('paid')}
+                  aria-pressed={paymentStatusFilter === 'paid'}
+                  className={`min-h-[36px] sm:min-h-0 inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                    paymentStatusFilter === 'paid'
+                      ? 'border-emerald-600 bg-emerald-600 text-white'
+                      : 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/40'
+                  }`}
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  <span>Paiement terminé</span>
+                  <span className="font-mono text-[11px] opacity-90">({directoryPaymentStats.paidCount})</span>
+                </button>
+              </div>
+
+              {paymentStatusFilter === 'unpaid' && (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-2.5 py-1 font-medium text-rose-700 dark:text-rose-300">
+                    <span>Relance paiements :</span>
+                    <strong className="font-mono tabular-nums">{formatMAD(filteredUnpaidBalanceTotal)}</strong>
+                    <span>restants</span>
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Patients Table (all 14 CSV columns) */}
@@ -2614,12 +3100,25 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
               paginatedPatients.map((p) => {
                 const lastRdv = p.lastAppointmentDate || lastVisitDateByPatient.get(p.id) || '';
                 const age = p.birthDate ? getPatientAge(p.birthDate) : null;
+                const telUri = buildTelUri(p.phone);
+                const rowStatus = permissions.canViewFinancialTotals
+                  ? resolvePatientPaymentStatus(p, patientFinancialsByPatient)
+                  : null;
+                const patientDisplayName =
+                  p.fullName || `${p.lastName} ${p.firstName}`.trim();
                 return (
-                  <button
+                  <div
                     key={p.id}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     onClick={() => setSelectedPatientId(p.id)}
-                    className="w-full text-left px-4 py-3.5 hover:bg-slate-50 dark:hover:bg-slate-800/60 active:bg-slate-100 dark:active:bg-slate-800 transition-colors space-y-1.5"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setSelectedPatientId(p.id);
+                      }
+                    }}
+                    className="w-full text-left px-4 py-3.5 hover:bg-slate-50 dark:hover:bg-slate-800/60 active:bg-slate-100 dark:active:bg-slate-800 transition-colors space-y-2 cursor-pointer"
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
@@ -2628,7 +3127,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                             {p.fileNumber}
                           </span>
                           <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                            {p.fullName || `${p.lastName} ${p.firstName}`.trim()}
+                            {patientDisplayName}
                           </span>
                         </div>
                         <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums truncate mt-0.5">
@@ -2639,17 +3138,15 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                       </div>
 
                       <div className="text-right shrink-0 space-y-0.5">
-                        {permissions.canViewFinancialTotals && (
+                        {rowStatus && (
                           <p
                             className={`font-mono text-xs font-bold tabular-nums ${
-                              Number(p.remainingDue || 0) > 0
+                              rowStatus.isUnpaid
                                 ? 'text-red-700 dark:text-red-400'
                                 : 'text-emerald-700 dark:text-emerald-400'
                             }`}
                           >
-                            {Number(p.remainingDue || 0) > 0
-                              ? `${formatMAD(Number(p.remainingDue || 0))} dû`
-                              : 'Soldé'}
+                            {rowStatus.isUnpaid ? `${formatMAD(rowStatus.patientBalanceDue)} dû` : 'Soldé'}
                           </p>
                         )}
                         <p className="font-mono text-[10px] text-slate-400 dark:text-slate-500 tabular-nums">
@@ -2664,7 +3161,29 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                         <span className="truncate">{p.alertSummary || 'Alerte médicale critique'}</span>
                       </p>
                     )}
-                  </button>
+
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={!telUri || callingPatientId === p.id}
+                        onClick={(e) => void handleCallDirectoryPatient(e, p)}
+                        title={telUri ? `Appeler ${patientDisplayName} (${p.phone})` : 'Numéro de téléphone manquant'}
+                        aria-label={telUri ? `Appeler ${patientDisplayName}` : `Numéro de téléphone manquant pour ${patientDisplayName}`}
+                        className={`min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                          rowStatus?.isUnpaid && telUri
+                            ? 'border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700'
+                        }`}
+                      >
+                        <Phone className="h-3.5 w-3.5 shrink-0" />
+                        <span>{callingPatientId === p.id ? 'Appel...' : 'Appeler'}</span>
+                      </button>
+
+                      <span className="text-[11px] font-medium text-sky-700 dark:text-sky-400">
+                        Ouvrir dossier →
+                      </span>
+                    </div>
+                  </div>
                 );
               })
             )}
@@ -2690,7 +3209,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                   <th className="px-3 py-3 font-medium">Source de référence</th>
                   <th className="px-3 py-3 font-medium">Créé le / Par</th>
                   <th className="px-3 py-3 font-medium">Mis à jour à / par</th>
-                  <th className="px-3 py-3 font-medium text-right">Dossier 360°</th>
+                  <th className="px-3 py-3 font-medium text-right">Actions &amp; Dossier</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -2703,6 +3222,12 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                 ) : (
                   paginatedPatients.map((p) => {
                     const lastRdv = p.lastAppointmentDate || lastVisitDateByPatient.get(p.id) || '';
+                    const telUri = buildTelUri(p.phone);
+                    const rowStatus = permissions.canViewFinancialTotals
+                      ? resolvePatientPaymentStatus(p, patientFinancialsByPatient)
+                      : null;
+                    const patientDisplayName =
+                      p.fullName || `${p.lastName} ${p.firstName}`.trim();
                     return (
                       <tr
                         key={p.id}
@@ -2714,7 +3239,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                         </td>
                         <td className="px-3 py-2.5 min-w-[160px]">
                           <p className="font-semibold text-slate-900 dark:text-slate-100">
-                            {p.fullName || `${p.lastName} ${p.firstName}`.trim()}
+                            {patientDisplayName}
                           </p>
                           {(p.cin || p.hasCriticalAlert) && (
                             <p className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -2751,19 +3276,19 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                         <td className="px-3 py-2.5 font-mono text-slate-700 dark:text-slate-300 tabular-nums whitespace-nowrap">
                           {p.phone || '—'}
                         </td>
-                        {permissions.canViewFinancialTotals && (
+                        {rowStatus && (
                           <>
                             <td className="px-3 py-2.5 text-right font-mono font-medium text-slate-900 dark:text-slate-100 tabular-nums whitespace-nowrap">
-                              {formatMAD(Number(p.totalBilled || 0))}
+                              {formatMAD(rowStatus.totalBilled)}
                             </td>
                             <td
                               className={`px-3 py-2.5 text-right font-mono font-semibold tabular-nums whitespace-nowrap ${
-                                Number(p.remainingDue || 0) > 0
+                                rowStatus.isUnpaid
                                   ? 'text-red-700 dark:text-red-400'
                                   : 'text-emerald-700 dark:text-emerald-400'
                               }`}
                             >
-                              {formatMAD(Number(p.remainingDue || 0))}
+                              {formatMAD(rowStatus.patientBalanceDue)}
                             </td>
                             <td className="px-3 py-2.5 text-right font-mono text-slate-700 dark:text-slate-300 tabular-nums whitespace-nowrap">
                               {formatMAD(Number(p.walletBalance || 0))}
@@ -2786,6 +3311,21 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                         </td>
                         <td className="px-3 py-2.5 text-right whitespace-nowrap">
                           <div className="inline-flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              disabled={!telUri || callingPatientId === p.id}
+                              onClick={(e) => void handleCallDirectoryPatient(e, p)}
+                              title={telUri ? `Appeler ${patientDisplayName} (${p.phone})` : 'Numéro de téléphone manquant'}
+                              aria-label={telUri ? `Appeler ${patientDisplayName}` : `Numéro de téléphone manquant pour ${patientDisplayName}`}
+                              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                                rowStatus?.isUnpaid && telUri
+                                  ? 'border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700'
+                                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 hover:border-emerald-300 dark:hover:border-emerald-800'
+                              }`}
+                            >
+                              <Phone className="h-3.5 w-3.5 shrink-0" />
+                              <span>{callingPatientId === p.id ? 'Appel...' : 'Appeler'}</span>
+                            </button>
                             {permissions.canEditPatientsIdentity && (
                               <button
                                 type="button"
@@ -2948,14 +3488,12 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
           <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
             {permissions.canViewFinancialTotals && (
               <div className="flex flex-wrap items-center justify-between sm:justify-start gap-3 w-full sm:w-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 px-3.5 py-2 text-left sm:text-right">
-                {selectedPatient.totalBilled !== undefined && (
-                  <div>
-                    <p className="text-[10px] text-slate-500 dark:text-slate-400">Total soins</p>
-                    <p className="font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-                      {formatMAD(Number(selectedPatient.totalBilled || 0))}
-                    </p>
-                  </div>
-                )}
+                <div>
+                  <p className="text-[10px] text-slate-500 dark:text-slate-400">Total soins</p>
+                  <p className="font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                    {formatMAD(patientTotalBilled)}
+                  </p>
+                </div>
                 {Number(selectedPatient.walletBalance || 0) > 0 && (
                   <div>
                     <p className="text-[10px] text-slate-500 dark:text-slate-400">Solde portefeuille</p>
@@ -2968,13 +3506,18 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">Reste à payer</p>
                   <p
                     className={`font-mono text-sm font-bold tabular-nums ${
-                      patientBalanceDue > 0
+                      patientBalanceDue > 0.01
                         ? 'text-red-700 dark:text-red-400'
                         : 'text-emerald-700 dark:text-emerald-400'
                     }`}
                   >
                     {formatMAD(patientBalanceDue)}
                   </p>
+                  {patientInsuranceDue > 0.01 && (
+                    <p className="font-mono text-[10px] text-sky-700 dark:text-sky-400 tabular-nums">
+                      + {formatMAD(patientInsuranceDue)} mutuelle
+                    </p>
+                  )}
                 </div>
               </div>
             )}
@@ -3059,18 +3602,18 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
             <button
               type="button"
               onClick={() => handleExportPatientsCsv([selectedPatient], selectedPatient)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors whitespace-nowrap min-h-[40px]"
             >
-              <Download className="h-3.5 w-3.5" />
+              <Download className="h-3.5 w-3.5 shrink-0" />
               <span>Exporter CSV</span>
             </button>
             {permissions.canEditPatientsIdentity && (
               <button
                 type="button"
                 onClick={() => openEditPatientModal(selectedPatient)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap min-h-[40px]"
               >
-                <Pencil className="h-3.5 w-3.5" />
+                <Pencil className="h-3.5 w-3.5 shrink-0" />
                 <span>Modifier Fiche &amp; Anamnèse</span>
               </button>
             )}
@@ -3079,9 +3622,9 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                 type="button"
                 onClick={() => setDeletePatientTarget(selectedPatient)}
                 title="Supprimer ce dossier patient"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50/80 dark:bg-rose-950/40 px-3 py-2 text-xs font-medium text-rose-700 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/50 whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50/80 dark:bg-rose-950/40 px-3 py-2 text-xs font-medium text-rose-700 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/50 whitespace-nowrap min-h-[40px]"
               >
-                <Trash2 className="h-3.5 w-3.5" />
+                <Trash2 className="h-3.5 w-3.5 shrink-0" />
                 <span>Supprimer</span>
               </button>
             )}
@@ -3144,6 +3687,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
               setEditingActCreatedBy('');
               setSplitActPerTooth(false);
               setNoteForm({
+                parentActId: '',
                 date: todayISO(),
                 realizationDate: todayISO(),
                 tooth: toothId,
@@ -3207,6 +3751,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                     setEditingActCreatedBy('');
                     setSplitActPerTooth(false);
                     setNoteForm({
+                      parentActId: '',
                       date: todayISO(),
                       realizationDate: todayISO(),
                       tooth: '',
@@ -3304,7 +3849,8 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {filteredPatientActs.map((act) => {
+                    {hierarchicalPatientActs.map((row) => {
+                      const act = row.act;
                       const canEditAct =
                         permissions.canEditOdontogramAndNotes &&
                         (actualRole === 'titulaire' || actualRole === 'collaborateur');
@@ -3317,38 +3863,79 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                       const canCreateInv = permissions.canCreateInvoicesAndPayments;
                       const canPrintExistingInv =
                         Boolean(act.linkedInvoice) && permissions.canViewFinancialTotals;
+                      const actPays = patientPayments.filter(
+                        (p) =>
+                          p.actIdRef === act.id ||
+                          (act.linkedInvoice ? p.invoiceId === act.linkedInvoice.id : false)
+                      );
 
                       return (
-                        <tr key={act.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 align-top">
+                        <tr
+                          key={act.id}
+                          className={`align-top ${
+                            row.isSubAct
+                              ? 'bg-indigo-50/35 dark:bg-indigo-950/20 hover:bg-indigo-50/70 dark:hover:bg-indigo-950/35'
+                              : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                          }`}
+                        >
                           <td className="px-3 py-2.5 font-mono text-slate-600 dark:text-slate-300 tabular-nums whitespace-nowrap">
-                            <div>{act.date ? formatDateFR(act.date) : '—'}</div>
-                            {act.realizationDate && act.realizationDate !== act.date && (
-                              <div className="text-[10px] text-slate-400">
-                                Réal. {formatDateFR(act.realizationDate)}
-                              </div>
-                            )}
-                          </td>
-                          <td className="px-3 py-2.5 text-slate-800 dark:text-slate-200 min-w-[210px] max-w-xs">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              {act.actCode && (
-                                <span className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:text-slate-300">
-                                  {act.actCode}
-                                </span>
+                            <div className={row.isSubAct ? 'pl-3 border-l-2 border-indigo-400 dark:border-indigo-500' : ''}>
+                              <div>{act.date ? formatDateFR(act.date) : '—'}</div>
+                              {act.realizationDate && act.realizationDate !== act.date && (
+                                <div className="text-[10px] text-slate-400">
+                                  Réal. {formatDateFR(act.realizationDate)}
+                                </div>
                               )}
-                              <span className="font-semibold text-slate-900 dark:text-slate-100">
-                                {act.actName}
-                              </span>
                             </div>
-                            {act.materials && (
-                              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                                Matériaux : {act.materials}
-                              </p>
-                            )}
-                            {act.report && (
-                              <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5 line-clamp-2">
-                                {act.report}
-                              </p>
-                            )}
+                          </td>
+                          <td className="px-3 py-2.5 text-slate-800 dark:text-slate-200 min-w-[220px] max-w-xs">
+                            <div className={`flex items-start gap-1.5 ${row.isSubAct ? 'pl-3' : ''}`}>
+                              {row.isSubAct && (
+                                <CornerDownRight className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400 shrink-0 mt-0.5" />
+                              )}
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {row.isSubAct && (
+                                    <span className="rounded bg-indigo-100 dark:bg-indigo-950/80 border border-indigo-200 dark:border-indigo-800 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
+                                      {row.isOrphanSubAct && row.parentAct
+                                        ? `Sous-acte de : ${row.parentAct.actName}`
+                                        : 'Sous-acte'}
+                                    </span>
+                                  )}
+                                  {act.actCode && (
+                                    <span className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:text-slate-300">
+                                      {act.actCode}
+                                    </span>
+                                  )}
+                                  <span className="font-semibold text-slate-900 dark:text-slate-100">
+                                    {act.actName}
+                                  </span>
+                                </div>
+                                {!row.isSubAct && row.subActsCount > 0 && (
+                                  <div className="mt-1 inline-flex flex-wrap items-center gap-1.5 rounded-md border border-indigo-200/80 dark:border-indigo-800/80 bg-indigo-50/70 dark:bg-indigo-950/40 px-2 py-0.5 text-[10px] text-indigo-700 dark:text-indigo-300">
+                                    <span className="font-semibold">
+                                      {row.subActsCount} sous-acte{row.subActsCount > 1 ? 's' : ''}
+                                    </span>
+                                    {permissions.canViewFinancialTotals && (
+                                      <span className="font-mono">
+                                        · Cumul {formatMAD(row.groupTotals.totalPrice)} (Reste{' '}
+                                        {formatMAD(row.groupTotals.totalRemaining)})
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                                {act.materials && (
+                                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                    Matériaux : {act.materials}
+                                  </p>
+                                )}
+                                {act.report && (
+                                  <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5 line-clamp-2">
+                                    {act.report}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
                           </td>
                           <td className="px-3 py-2.5 font-mono text-sky-700 dark:text-sky-400 whitespace-nowrap">
                             {act.tooth || '—'}
@@ -3406,24 +3993,57 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                               )}
                             </div>
                           </td>
-                          <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                          <td className="px-3 py-2.5 text-right min-w-[230px]">
                             <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                              {canEditAct && !row.isSubAct && (
+                                <button
+                                  type="button"
+                                  onClick={() => openAddSubActModal(act)}
+                                  title="Ajouter un sous-acte rattaché à cet acte"
+                                  className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/50 px-2 py-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 whitespace-nowrap shrink-0"
+                                >
+                                  <Plus className="h-3 w-3 shrink-0" />
+                                  <span>Sous-acte</span>
+                                </button>
+                              )}
                               {canPayAct && (act.remainingAmount > 0 || act.price === 0) && (
                                 <button
                                   type="button"
                                   onClick={() => openPayActModal(act)}
                                   title="Enregistrer un paiement pour cet acte"
-                                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700"
+                                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 whitespace-nowrap shrink-0"
                                 >
-                                  <CreditCard className="h-3 w-3" />
+                                  <CreditCard className="h-3 w-3 shrink-0" />
                                   <span>Paiement</span>
                                 </button>
                               )}
                               {canPayAct && act.remainingAmount <= 0 && act.price > 0 && (
-                                <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 px-2 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
-                                  <CheckCircle2 className="h-3 w-3" />
+                                <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 px-2 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 whitespace-nowrap shrink-0">
+                                  <CheckCircle2 className="h-3 w-3 shrink-0" />
                                   <span>Soldé</span>
                                 </span>
+                              )}
+                              {canPayAct && actPays.length === 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => openEditPatientPaymentModal(actPays[0])}
+                                  title={`Modifier le paiement (${formatMAD(actPays[0].amount)})`}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 whitespace-nowrap shrink-0"
+                                >
+                                  <Pencil className="h-3 w-3 shrink-0" />
+                                  <span>Modifier paiement</span>
+                                </button>
+                              )}
+                              {canPayAct && actPays.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => openPayActModal(act)}
+                                  title={`Voir et modifier les ${actPays.length} paiements de cet acte`}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 whitespace-nowrap shrink-0"
+                                >
+                                  <Pencil className="h-3 w-3 shrink-0" />
+                                  <span>Paiements ({actPays.length})</span>
+                                </button>
                               )}
                               {(canCreateInv || canPrintExistingInv) && (
                                 <button
@@ -3435,13 +4055,13 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                                       ? `Imprimer la facture ${act.linkedInvoice.invoiceNumber}`
                                       : 'Créer une facture pour cet acte et l’imprimer'
                                   }
-                                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium border disabled:opacity-50 ${
+                                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium border disabled:opacity-50 whitespace-nowrap shrink-0 ${
                                     act.linkedInvoice
                                       ? 'border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50'
                                       : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700'
                                   }`}
                                 >
-                                  <Printer className="h-3 w-3" />
+                                  <Printer className="h-3 w-3 shrink-0" />
                                   <span>
                                     {busyActId === act.id
                                       ? 'Facturation...'
@@ -3475,9 +4095,9 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                                     })
                                   }
                                   title="Confirmer cet acte comme réalisé (Fini)"
-                                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/40"
+                                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 whitespace-nowrap shrink-0"
                                 >
-                                  <Check className="h-3 w-3" />
+                                  <Check className="h-3 w-3 shrink-0" />
                                   <span>Confirmer</span>
                                 </button>
                               )}
@@ -3487,7 +4107,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                                   onClick={() => openEditActModal(act)}
                                   title="Modifier cet acte"
                                   aria-label={`Modifier ${act.actName}`}
-                                  className="inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
+                                  className="min-h-[30px] min-w-[30px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 shrink-0"
                                 >
                                   <Pencil className="h-3.5 w-3.5" />
                                 </button>
@@ -3505,11 +4125,12 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                                       tooth: act.tooth,
                                       price: act.price,
                                       linkedInvoiceNumber: act.linkedInvoice?.invoiceNumber,
+                                      subActsCount: row.subActsCount,
                                     })
                                   }
                                   title="Supprimer cet acte"
                                   aria-label={`Supprimer ${act.actName}`}
-                                  className="inline-flex items-center justify-center rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 p-1.5 text-rose-700 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/50"
+                                  className="min-h-[30px] min-w-[30px] inline-flex items-center justify-center rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 p-1.5 text-rose-700 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/50 shrink-0"
                                 >
                                   <Trash2 className="h-3.5 w-3.5" />
                                 </button>
@@ -3536,6 +4157,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
               invoices={invoices}
               payments={payments}
               clinicalActs={clinicalActs}
+              unifiedActs={unifiedPatientActs}
               canNavigateFinance={permissions.canViewFinancialTotals}
               onNavigateInvoices={() => setActiveSection('invoices')}
               onNavigatePayments={() => setActiveSection('payments')}
@@ -4134,26 +4756,84 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
               ) : (
                 <div className="divide-y divide-slate-100 dark:divide-slate-800">
                   {patientPayments.map((pay) => (
-                    <div key={pay.id} className="py-2.5 flex items-start justify-between gap-3 text-xs">
-                      <div>
-                        <p className="font-semibold text-slate-900 dark:text-slate-100">
-                          {pay.actName || pay.receiptNumber}
-                        </p>
+                    <div
+                      key={pay.id}
+                      className="py-2.5 flex flex-wrap items-start justify-between gap-3 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="font-semibold text-slate-900 dark:text-slate-100">
+                            {pay.actName || pay.receiptNumber}
+                          </p>
+                          {pay.payerType === 'Mutuelle' && (
+                            <span className="rounded bg-indigo-50 dark:bg-indigo-950/60 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
+                              Mutuelle
+                            </span>
+                          )}
+                          {pay.isAdvance && (
+                            <span className="rounded bg-amber-50 dark:bg-amber-950/60 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                              Acompte
+                            </span>
+                          )}
+                        </div>
                         <p className="text-[11px] text-slate-500 dark:text-slate-400">
                           {formatDateFR(pay.date)} · {pay.rawMethod || pay.method}
+                          {pay.chequeNumber ? ` · Chq ${pay.chequeNumber}` : ''}
                           {pay.actCode ? ` · Code ${pay.actCode}` : ''}
                           {pay.enteredBy ? ` · Saisi par ${pay.enteredBy}` : ''}
                         </p>
-                      </div>
-                      <div className="text-right font-mono tabular-nums shrink-0">
-                        <p className={`font-semibold ${pay.amount < 0 ? 'text-rose-700 dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-400'}`}>
-                          {formatMAD(pay.amount)}
-                        </p>
-                        {pay.remainingBalance !== undefined && (
-                          <p className="text-[10px] text-slate-500 dark:text-slate-400">
-                            Reste : {formatMAD(pay.remainingBalance)}
+                        {pay.notes && (
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate" title={pay.notes}>
+                            Note : {pay.notes}
                           </p>
                         )}
+                      </div>
+                      <div className="flex flex-wrap items-center justify-end gap-2 shrink-0">
+                        <div className="text-right font-mono tabular-nums">
+                          <p className={`font-semibold ${pay.amount < 0 ? 'text-rose-700 dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-400'}`}>
+                            {formatMAD(pay.amount)}
+                          </p>
+                          {pay.remainingBalance !== undefined && (
+                            <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                              Reste : {formatMAD(pay.remainingBalance)}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1">
+                          {permissions.canCreateInvoicesAndPayments && (
+                            <button
+                              type="button"
+                              onClick={() => openEditPatientPaymentModal(pay)}
+                              title={`Modifier le paiement ${pay.receiptNumber}`}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
+                            >
+                              <Pencil className="h-3 w-3 shrink-0" />
+                              <span>Modifier</span>
+                            </button>
+                          )}
+                          {permissions.canViewFinancialTotals && (
+                            <button
+                              type="button"
+                              onClick={() => printPatientPaymentReceipt(pay)}
+                              title={`Imprimer le reçu ${pay.receiptNumber}`}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
+                            >
+                              <Printer className="h-3 w-3 shrink-0" />
+                              <span>Reçu</span>
+                            </button>
+                          )}
+                          {actualRole === 'titulaire' && (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeletePatientPayment(pay)}
+                              title={`Supprimer le paiement ${pay.receiptNumber}`}
+                              aria-label={`Supprimer le paiement ${pay.receiptNumber}`}
+                              className="min-h-[28px] min-w-[28px] inline-flex items-center justify-center rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 p-1.5 text-rose-700 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/50 shrink-0"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </div>
                   ))}
@@ -4806,12 +5486,15 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
           onCaptured={(img) => setSelectedImage(img)}
           onOpenImagingTab={() => setActiveTab('imaging')}
           onLogActivity={(detail) => {
+            const patientNameLabel =
+              selectedPatient.fullName ||
+              `${selectedPatient.firstName || ''} ${selectedPatient.lastName || ''}`.trim();
             void logActivity({
               category: 'clinique',
               title:
                 captureInitialMode === 'document'
-                  ? `Document scanné : ${selectedPatient.firstName} ${selectedPatient.lastName}`
-                  : `Capture imagerie rapide : ${selectedPatient.firstName} ${selectedPatient.lastName}`,
+                  ? `Document scanné : ${patientNameLabel}`
+                  : `Capture imagerie rapide : ${patientNameLabel}`,
               detail,
               section: 'patients',
               patientId: selectedPatient.id,
@@ -4835,7 +5518,11 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
         />
       )}
 
-      {showWaComposeModal && selectedPatient && (
+      {showWaComposeModal && selectedPatient && (() => {
+        const waPatientDisplayName =
+          selectedPatient.fullName ||
+          `${selectedPatient.firstName || ''} ${selectedPatient.lastName || ''}`.trim();
+        return (
         <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/55 dark:bg-slate-950/80 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
           <div className="my-auto w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto">
             <div className="flex items-start justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-3">
@@ -4847,14 +5534,15 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                   </h3>
                 </div>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  {selectedPatient.firstName} {selectedPatient.lastName} ·{' '}
+                  {waPatientDisplayName} ·{' '}
                   <span className="font-mono">{selectedPatient.phone}</span>
                 </p>
               </div>
               <button
                 type="button"
+                aria-label="Fermer"
                 onClick={() => setShowWaComposeModal(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -4873,7 +5561,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                 {[
                   {
                     label: 'Accueil / Contact',
-                    text: `Bonjour ${selectedPatient.firstName} ${selectedPatient.lastName}, message du ${
+                    text: `Bonjour ${waPatientDisplayName}, message du ${
                       clinicSettings?.clinicName || 'Cabinet Dentaire Dr. Sara Bchi'
                     }. Pour toute question, contactez-nous au ${
                       clinicSettings?.phone || '+212603710593'
@@ -4881,7 +5569,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                   },
                   {
                     label: 'Suivi post-soin',
-                    text: `Bonjour ${selectedPatient.firstName} ${selectedPatient.lastName}, nous espérons que vous vous portez bien suite à votre soin au ${
+                    text: `Bonjour ${waPatientDisplayName}, nous espérons que vous vous portez bien suite à votre soin au ${
                       clinicSettings?.clinicName || 'Cabinet Dentaire Dr. Sara Bchi'
                     }. N'hésitez pas à nous appeler au ${
                       clinicSettings?.phone || '+212603710593'
@@ -4889,7 +5577,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                   },
                   {
                     label: 'Contrôle semestriel',
-                    text: `Bonjour ${selectedPatient.firstName} ${selectedPatient.lastName}, il est temps de planifier votre contrôle dentaire au ${
+                    text: `Bonjour ${waPatientDisplayName}, il est temps de planifier votre contrôle dentaire au ${
                       clinicSettings?.clinicName || 'Cabinet Dentaire Dr. Sara Bchi'
                     }. Contactez-nous au ${clinicSettings?.phone || '+212603710593'}.`,
                   },
@@ -4950,20 +5638,20 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                 </div>
               )}
 
-              <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap-reverse sm:flex-nowrap justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   onClick={() => setShowWaComposeModal(false)}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-3.5 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 px-3.5 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
                 >
                   Annuler
                 </button>
                 <button
                   type="submit"
                   disabled={sendingWaCompose || !waComposeText.trim()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-4 py-2 font-semibold text-white disabled:opacity-55"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-4 py-2 font-semibold text-white disabled:opacity-55 whitespace-nowrap"
                 >
-                  <Send className="h-3.5 w-3.5" />
+                  <Send className="h-3.5 w-3.5 shrink-0" />
                   <span>
                     {sendingWaCompose
                       ? 'Envoi...'
@@ -4976,28 +5664,75 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
             </form>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {showNoteModal && (
         <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
           <div className="my-auto w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                {editingActId ? "Modifier l'acte clinique" : 'Saisir un acte clinique'}
+                {editingActId
+                  ? noteForm.parentActId
+                    ? 'Modifier le sous-acte clinique'
+                    : "Modifier l'acte clinique"
+                  : noteForm.parentActId
+                  ? 'Ajouter un sous-acte clinique'
+                  : 'Saisir un acte clinique'}
               </h3>
               <button
                 type="button"
+                aria-label="Fermer"
                 onClick={() => {
                   setShowNoteModal(false);
                   setEditingActId(null);
                   setEditingActSource(null);
                 }}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
             <form onSubmit={handleSaveClinicalNote} className="mt-4 space-y-3 text-xs">
+              <div className="rounded-lg border border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/60 dark:bg-indigo-950/30 p-3 space-y-1.5">
+                <label className="flex items-center gap-1.5 font-medium text-indigo-900 dark:text-indigo-200">
+                  <CornerDownRight className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                  <span>Rattacher comme sous-acte à un acte déjà ajouté (optionnel)</span>
+                </label>
+                {editingActHasChildren ? (
+                  <p className="text-[11px] text-indigo-700 dark:text-indigo-300">
+                    Cet acte principal contient déjà des sous-actes. Modifiez ou détachez ses sous-actes avant de le rattacher à un autre acte.
+                  </p>
+                ) : (
+                  <>
+                    <select
+                      value={noteForm.parentActId}
+                      onChange={(e) => setNoteForm({ ...noteForm, parentActId: e.target.value })}
+                      className="w-full rounded-lg border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 px-3 py-2"
+                    >
+                      <option value="">— Acte principal indépendant (aucun rattachement) —</option>
+                      {eligibleParentActs.map((parentOption) => (
+                        <option key={parentOption.id} value={parentOption.id}>
+                          {`${parentOption.date ? formatDateFR(parentOption.date) : 'Sans date'} · ${parentOption.actName}${parentOption.tooth ? ` (Dent ${parentOption.tooth})` : ''}${permissions.canViewFinancialTotals ? ` · ${formatMAD(parentOption.price)}` : ''}`}
+                        </option>
+                      ))}
+                    </select>
+                    {noteForm.parentActId && (() => {
+                      const selectedParent = unifiedPatientActs.find(
+                        (a) => a.id === noteForm.parentActId
+                      );
+                      if (!selectedParent) return null;
+                      return (
+                        <p className="text-[11px] text-indigo-700 dark:text-indigo-300">
+                          ↳ Sera enregistré sous : <strong>{selectedParent.actName}</strong>
+                          {selectedParent.tooth ? ` (Dent #${selectedParent.tooth})` : ''}
+                        </p>
+                      );
+                    })()}
+                  </>
+                )}
+              </div>
+
               <div>
                 <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
                   Modèle du catalogue (remplissage rapide)
@@ -5193,14 +5928,14 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                     setEditingActId(null);
                     setEditingActSource(null);
                   }}
-                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   Annuler
                 </button>
                 <button
                   type="submit"
                   disabled={savingNote}
-                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   {savingNote
                     ? 'Enregistrement...'
@@ -5235,9 +5970,10 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
               </div>
               <button
                 type="button"
+                aria-label="Fermer"
                 disabled={savingActPayment}
                 onClick={() => setPayActTarget(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -5263,6 +5999,54 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                 </strong>
               </div>
             </div>
+
+            {(() => {
+              const linkedPaymentsForAct = patientPayments.filter(
+                (p) =>
+                  p.actIdRef === payActTarget.id ||
+                  (payActTarget.linkedInvoice ? p.invoiceId === payActTarget.linkedInvoice.id : false)
+              );
+              if (linkedPaymentsForAct.length === 0) return null;
+              return (
+                <div className="mt-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 p-3 space-y-2 text-xs">
+                  <p className="font-semibold text-slate-800 dark:text-slate-200">
+                    Paiements déjà enregistrés ({linkedPaymentsForAct.length})
+                  </p>
+                  <div className="divide-y divide-slate-200/80 dark:divide-slate-700/80 max-h-36 overflow-y-auto">
+                    {linkedPaymentsForAct.map((existingPay) => (
+                      <div key={existingPay.id} className="py-1.5 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                            {formatMAD(existingPay.amount)}
+                          </span>
+                          <span className="text-slate-500 dark:text-slate-400">
+                            {' '}· {formatDateFR(existingPay.date)} · {existingPay.method}
+                            {existingPay.payerType === 'Mutuelle' ? ' (Mutuelle)' : ''}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => openEditPatientPaymentModal(existingPay)}
+                            className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
+                          >
+                            <Pencil className="h-3 w-3" />
+                            <span>Modifier</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => printPatientPaymentReceipt(existingPay)}
+                            className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
+                          >
+                            <Printer className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
 
             <form onSubmit={(e) => void handleSaveActPayment(e, false)} className="mt-4 space-y-3 text-xs">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
@@ -5380,7 +6164,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                   type="button"
                   disabled={savingActPayment}
                   onClick={() => setPayActTarget(null)}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   Annuler
                 </button>
@@ -5388,17 +6172,17 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                   type="button"
                   disabled={savingActPayment}
                   onClick={(e) => void handleSaveActPayment(e, true)}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-600 bg-emerald-50 dark:bg-emerald-950/40 px-3.5 py-2 font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-600 bg-emerald-50 dark:bg-emerald-950/40 px-3.5 py-2 font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 disabled:opacity-60 whitespace-nowrap"
                 >
-                  <Printer className="h-3.5 w-3.5" />
+                  <Printer className="h-3.5 w-3.5 shrink-0" />
                   <span>Valider &amp; Imprimer reçu</span>
                 </button>
                 <button
                   type="submit"
                   disabled={savingActPayment}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 font-medium text-white hover:bg-emerald-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 font-medium text-white hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap"
                 >
-                  <CreditCard className="h-3.5 w-3.5" />
+                  <CreditCard className="h-3.5 w-3.5 shrink-0" />
                   <span>{savingActPayment ? 'Validation...' : 'Valider le paiement'}</span>
                 </button>
               </div>
@@ -5407,21 +6191,248 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
         </div>
       )}
 
+      {editingPatientPayment && (
+        <div
+          className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto"
+          onClick={() => !savingPatientPaymentEdit && setEditingPatientPayment(null)}
+        >
+          <div
+            className="my-auto w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Modifier le paiement {editingPatientPayment.receiptNumber}
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {selectedPatient.firstName} {selectedPatient.lastName}
+                  {editingPatientPayment.actName ? ` · ${editingPatientPayment.actName}` : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Fermer"
+                disabled={savingPatientPaymentEdit}
+                onClick={() => setEditingPatientPayment(null)}
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleSaveEditPatientPayment(e)} className="mt-4 space-y-3 text-xs">
+              <div className="rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400">
+                  Montant initial : <strong className="text-slate-900 dark:text-slate-100 font-mono">{formatMAD(editingPatientPayment.amount)}</strong>
+                </span>
+                <span className="text-slate-500 dark:text-slate-400">
+                  Nouveau montant :{' '}
+                  <strong className="text-emerald-700 dark:text-emerald-400 font-mono">
+                    {formatMAD(Number(editPatientPayForm.amount) || 0)}
+                  </strong>
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Montant (MAD) *
+                  </label>
+                  <input
+                    type="number"
+                    min={editingPatientPayment.amount < 0 ? undefined : 0.01}
+                    step="any"
+                    required
+                    value={editPatientPayForm.amount}
+                    onChange={(e) =>
+                      setEditPatientPayForm({
+                        ...editPatientPayForm,
+                        amount: Number(e.target.value),
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Mode de règlement
+                  </label>
+                  <select
+                    value={editPatientPayForm.method}
+                    onChange={(e) =>
+                      setEditPatientPayForm({
+                        ...editPatientPayForm,
+                        method: e.target.value as PaymentMethod,
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                  >
+                    <option value="Espèces">Espèces</option>
+                    <option value="Carte bancaire">Carte bancaire</option>
+                    <option value="Virement">Virement</option>
+                    <option value="Chèque">Chèque</option>
+                    <option value="Solde Portefeuille">Solde Portefeuille</option>
+                  </select>
+                </div>
+                <div className="min-w-0">
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Date d&apos;encaissement *
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={editPatientPayForm.date}
+                    onChange={(e) =>
+                      setEditPatientPayForm({ ...editPatientPayForm, date: e.target.value })
+                    }
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono"
+                  />
+                </div>
+              </div>
+
+              {editPatientPayForm.method === 'Chèque' && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-200 dark:border-slate-700">
+                  <input
+                    placeholder="N° Chèque"
+                    value={editPatientPayForm.chequeNumber}
+                    onChange={(e) =>
+                      setEditPatientPayForm({
+                        ...editPatientPayForm,
+                        chequeNumber: e.target.value,
+                      })
+                    }
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-1.5 font-mono"
+                  />
+                  <input
+                    placeholder="Banque"
+                    value={editPatientPayForm.bankName}
+                    onChange={(e) =>
+                      setEditPatientPayForm({ ...editPatientPayForm, bankName: e.target.value })
+                    }
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-1.5"
+                  />
+                  <input
+                    type="date"
+                    value={editPatientPayForm.chequeDepositDate}
+                    onChange={(e) =>
+                      setEditPatientPayForm({
+                        ...editPatientPayForm,
+                        chequeDepositDate: e.target.value,
+                      })
+                    }
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                <select
+                  value={editPatientPayForm.payerType}
+                  onChange={(e) =>
+                    setEditPatientPayForm({
+                      ...editPatientPayForm,
+                      payerType: e.target.value as 'Patient' | 'Mutuelle',
+                    })
+                  }
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                >
+                  <option value="Patient">Règlement Patient</option>
+                  <option value="Mutuelle">Remboursement Mutuelle</option>
+                </select>
+                <label className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={editPatientPayForm.isAdvance}
+                    onChange={(e) =>
+                      setEditPatientPayForm({
+                        ...editPatientPayForm,
+                        isAdvance: e.target.checked,
+                      })
+                    }
+                  />
+                  <span>Acompte / Avance</span>
+                </label>
+              </div>
+
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Notes / référence
+                </label>
+                <input
+                  maxLength={250}
+                  placeholder="Notes ou référence du règlement..."
+                  value={editPatientPayForm.notes}
+                  onChange={(e) =>
+                    setEditPatientPayForm({ ...editPatientPayForm, notes: e.target.value })
+                  }
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+                />
+              </div>
+
+              <p className="rounded-lg bg-sky-50 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-800 px-3 py-2 text-[11px] text-sky-800 dark:text-sky-200">
+                La modification met automatiquement à jour le solde de l&apos;acte, de la facture liée et du dossier patient.
+              </p>
+
+              <div className="flex flex-wrap-reverse sm:flex-nowrap justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={savingPatientPaymentEdit}
+                  onClick={() => setEditingPatientPayment(null)}
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60 whitespace-nowrap"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingPatientPaymentEdit}
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap"
+                >
+                  <Check className="h-3.5 w-3.5 shrink-0" />
+                  <span>{savingPatientPaymentEdit ? 'Enregistrement...' : 'Enregistrer les modifications'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <ConfirmActionModal
+        open={Boolean(confirmDeletePatientPayment)}
+        tone="danger"
+        title={
+          confirmDeletePatientPayment
+            ? `Supprimer l'encaissement ${confirmDeletePatientPayment.receiptNumber} ?`
+            : 'Supprimer ?'
+        }
+        description={
+          confirmDeletePatientPayment
+            ? `L'encaissement de ${formatMAD(confirmDeletePatientPayment.amount)} (${confirmDeletePatientPayment.actName || confirmDeletePatientPayment.receiptNumber}) sera supprimé définitivement et les soldes facture / acte seront recalculés.`
+            : ''
+        }
+        confirmLabel="Supprimer définitivement"
+        busy={deletingPatientPayment}
+        onCancel={() => setConfirmDeletePatientPayment(null)}
+        onConfirm={() => {
+          if (confirmDeletePatientPayment) void handleConfirmDeletePatientPayment();
+        }}
+      />
+
       {deleteActTarget && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-4"
+          className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto"
           onClick={() => !deletingAct && setDeleteActTarget(null)}
         >
           <div
-            className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xl space-y-4 text-xs"
+            className="my-auto w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-xl space-y-4 text-xs max-h-[90dvh] overflow-y-auto"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-400">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-400 shrink-0">
                   <Trash2 className="h-4 w-4" />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                     Supprimer cet acte clinique ?
                   </h3>
@@ -5432,9 +6443,10 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
               </div>
               <button
                 type="button"
+                aria-label="Fermer"
                 disabled={deletingAct}
                 onClick={() => setDeleteActTarget(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -5454,14 +6466,20 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                   Note : la facture associée ({deleteActTarget.linkedInvoiceNumber}) restera consultable dans Factures.
                 </p>
               )}
+              {(deleteActTarget.subActsCount || 0) > 0 && (
+                <p className="text-indigo-700 dark:text-indigo-300 pt-1">
+                  Attention : cet acte contient {deleteActTarget.subActsCount} sous-acte
+                  {(deleteActTarget.subActsCount || 0) > 1 ? 's' : ''}. Ils seront conservés en tant qu&apos;actes indépendants.
+                </p>
+              )}
             </div>
 
-            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+            <div className="flex flex-wrap-reverse sm:flex-nowrap justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
               <button
                 type="button"
                 disabled={deletingAct}
                 onClick={() => setDeleteActTarget(null)}
-                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
+                className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60 whitespace-nowrap"
               >
                 Annuler
               </button>
@@ -5469,9 +6487,9 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                 type="button"
                 disabled={deletingAct}
                 onClick={() => void handleConfirmDeleteAct()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-4 py-2 font-medium text-white hover:bg-rose-700 disabled:opacity-60"
+                className="w-full sm:w-auto min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 rounded-lg bg-rose-600 px-4 py-2 font-medium text-white hover:bg-rose-700 disabled:opacity-60 whitespace-nowrap"
               >
-                <Trash2 className="h-3.5 w-3.5" />
+                <Trash2 className="h-3.5 w-3.5 shrink-0" />
                 <span>{deletingAct ? 'Suppression...' : 'Confirmer la suppression'}</span>
               </button>
             </div>
@@ -5482,11 +6500,11 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
       {/* Modale Modifier un document / cliché */}
       {editImagingTarget && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-4"
+          className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto"
           onClick={() => !savingImagingEdit && setEditImagingTarget(null)}
         >
           <div
-            className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xl space-y-4 text-xs"
+            className="my-auto w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-xl space-y-4 text-xs max-h-[90dvh] overflow-y-auto"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
@@ -5495,9 +6513,10 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
               </h3>
               <button
                 type="button"
+                aria-label="Fermer"
                 disabled={savingImagingEdit}
                 onClick={() => setEditImagingTarget(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -5569,19 +6588,19 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
                 />
               </div>
-              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap-reverse sm:flex-nowrap justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   disabled={savingImagingEdit}
                   onClick={() => setEditImagingTarget(null)}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-3.5 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 px-3.5 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
                 >
                   Annuler
                 </button>
                 <button
                   type="submit"
                   disabled={savingImagingEdit}
-                  className="rounded-lg bg-sky-600 px-4 py-2 font-semibold text-white hover:bg-sky-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-sky-600 px-4 py-2 font-semibold text-white hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   {savingImagingEdit ? 'Enregistrement...' : 'Confirmer la modification'}
                 </button>
@@ -5694,7 +6713,12 @@ const PatientModal: React.FC<PatientModalProps> = ({
         <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
           {editing ? 'Modifier la fiche patient' : 'Nouveau Dossier Patient'}
         </h3>
-        <button type="button" onClick={onClose} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
+        <button
+          type="button"
+          aria-label="Fermer"
+          onClick={onClose}
+          className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+        >
           <X className="h-4 w-4" />
         </button>
       </div>
@@ -5889,14 +6913,14 @@ const PatientModal: React.FC<PatientModalProps> = ({
             type="button"
             disabled={saving}
             onClick={onClose}
-            className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
+            className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60 whitespace-nowrap"
           >
             Annuler
           </button>
           <button
             type="submit"
             disabled={saving}
-            className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+            className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap"
           >
             {saving ? 'Enregistrement...' : 'Enregistrer le dossier'}
           </button>

@@ -119,13 +119,29 @@ export const TreatmentPlansView: React.FC = () => {
     }
   }, [actsCatalog, newItemForm.actName]);
 
+  const patientById = useMemo(
+    () => new Map(patients.map((p) => [p.id, p])),
+    [patients]
+  );
+
+  const resolvePlanPatientName = (patientId: string, fallbackName: string) => {
+    const pat = patientById.get(patientId);
+    if (!pat) return fallbackName;
+    return pat.fullName || `${pat.firstName || ''} ${pat.lastName || ''}`.trim() || fallbackName;
+  };
+
   const filteredPlans = useMemo(() => {
     const q = planSearch.trim().toLowerCase();
     return treatmentPlans.filter((pl) => {
       if (planStatusFilter !== 'all' && pl.status !== planStatusFilter) return false;
       if (!q) return true;
+      const pat = patientById.get(pl.patientId);
+      const liveName = pat
+        ? pat.fullName || `${pat.firstName || ''} ${pat.lastName || ''}`.trim() || pl.patientName
+        : pl.patientName;
       const haystack = [
         pl.quoteNumber,
+        liveName,
         pl.patientName,
         pl.patientFileNumber,
         pl.practitionerName,
@@ -138,7 +154,7 @@ export const TreatmentPlansView: React.FC = () => {
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [treatmentPlans, planSearch, planStatusFilter]);
+  }, [treatmentPlans, patientById, planSearch, planStatusFilter]);
 
   const selectedPlan = useMemo(
     () =>
@@ -451,7 +467,7 @@ export const TreatmentPlansView: React.FC = () => {
         {
           invoiceNumber: `FAC-${new Date().getFullYear()}-${String(invNum).padStart(3, '0')}`,
           patientId: plan.patientId,
-          patientName: plan.patientName,
+          patientName: resolvePlanPatientName(plan.patientId, plan.patientName),
           practitionerId: plan.practitionerId,
           practitionerName: plan.practitionerName,
           planId: plan.id,
@@ -508,7 +524,7 @@ export const TreatmentPlansView: React.FC = () => {
       subtitle: plan.title,
       reference: plan.quoteNumber,
       date: plan.quoteDate || todayISO(),
-      patientName: plan.patientName,
+      patientName: resolvePlanPatientName(plan.patientId, plan.patientName),
       patientCin: pat?.cin,
       patientPhone: pat?.phone,
       patientInsurance: pat ? `${pat.insuranceType} (${pat.coverageRate}%)` : 'Aucune',
@@ -608,11 +624,11 @@ export const TreatmentPlansView: React.FC = () => {
     <div className="space-y-5">
       {/* Header tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-        <div className="flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800 p-1">
+        <div className="flex items-center gap-1 max-w-full overflow-x-auto scrollbar-none rounded-lg bg-slate-100 dark:bg-slate-800 p-1">
           <button
             type="button"
             onClick={() => setTab('plans')}
-            className={`rounded-md px-3.5 py-1.5 text-xs font-medium ${
+            className={`rounded-md px-3.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
               tab === 'plans' ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-sm' : 'text-slate-600 dark:text-slate-400'
             }`}
           >
@@ -621,7 +637,7 @@ export const TreatmentPlansView: React.FC = () => {
           <button
             type="button"
             onClick={() => setTab('catalog')}
-            className={`rounded-md px-3.5 py-1.5 text-xs font-medium ${
+            className={`rounded-md px-3.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
               tab === 'catalog' ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-sm' : 'text-slate-600 dark:text-slate-400'
             }`}
           >
@@ -646,9 +662,9 @@ export const TreatmentPlansView: React.FC = () => {
               });
               setShowNewPlanModal(true);
             }}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-700"
+            className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-700 whitespace-nowrap"
           >
-            <Plus className="h-3.5 w-3.5" />
+            <Plus className="h-3.5 w-3.5 shrink-0" />
             <span>Nouveau Devis / Plan</span>
           </button>
         )}
@@ -669,9 +685,9 @@ export const TreatmentPlansView: React.FC = () => {
               });
               setShowNewActModal(true);
             }}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-700"
+            className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-700 whitespace-nowrap"
           >
-            <Plus className="h-3.5 w-3.5" />
+            <Plus className="h-3.5 w-3.5 shrink-0" />
             <span>Ajouter un acte</span>
           </button>
         )}
@@ -744,7 +760,7 @@ export const TreatmentPlansView: React.FC = () => {
                       </span>
                     </div>
                     <p className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      {pl.patientName}
+                      {resolvePlanPatientName(pl.patientId, pl.patientName)}
                     </p>
                     <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
                       {pl.title}
@@ -792,7 +808,7 @@ export const TreatmentPlansView: React.FC = () => {
                         className="text-sky-700 dark:text-sky-400 hover:underline text-left"
                         title="Ouvrir le dossier patient 360°"
                       >
-                        {selectedPlan.patientName}
+                        {resolvePlanPatientName(selectedPlan.patientId, selectedPlan.patientName)}
                       </button>{' '}
                       — {selectedPlan.title}
                     </h2>
@@ -813,7 +829,7 @@ export const TreatmentPlansView: React.FC = () => {
                         disabled={busyPlanAction}
                         value={selectedPlan.status}
                         onChange={(e) => handleUpdatePlanStatus(selectedPlan.id, e.target.value as PlanStatus)}
-                        className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 disabled:opacity-60"
+                        className="min-w-0 max-w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 disabled:opacity-60"
                       >
                         {PLAN_STATUSES.map((st) => (
                           <option key={st} value={st}>
@@ -826,9 +842,9 @@ export const TreatmentPlansView: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => handlePrintQuote(selectedPlan)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
                     >
-                      <Printer className="h-3.5 w-3.5" />
+                      <Printer className="h-3.5 w-3.5 shrink-0" />
                       <span>Imprimer Devis</span>
                     </button>
 
@@ -838,9 +854,9 @@ export const TreatmentPlansView: React.FC = () => {
                           type="button"
                           disabled={busyPlanAction}
                           onClick={() => openEditPlanModal(selectedPlan)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60 whitespace-nowrap shrink-0"
                         >
-                          <Pencil className="h-3.5 w-3.5" />
+                          <Pencil className="h-3.5 w-3.5 shrink-0" />
                           <span>Modifier</span>
                         </button>
                       )}
@@ -850,9 +866,9 @@ export const TreatmentPlansView: React.FC = () => {
                         type="button"
                         disabled={busyPlanAction}
                         onClick={() => setPendingConfirm({ kind: 'lock-plan', plan: selectedPlan })}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/60 px-3 py-2 text-xs font-medium text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-60"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/60 px-3 py-2 text-xs font-medium text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-60 whitespace-nowrap shrink-0"
                       >
-                        <Check className="h-3.5 w-3.5" />
+                        <Check className="h-3.5 w-3.5 shrink-0" />
                         <span>Valider & Verrouiller</span>
                       </button>
                     )}
@@ -868,9 +884,9 @@ export const TreatmentPlansView: React.FC = () => {
                             setPendingConfirm({ kind: 'convert-plan', plan: selectedPlan });
                           }
                         }}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-2 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-2 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap shrink-0"
                       >
-                        <FileText className="h-3.5 w-3.5" />
+                        <FileText className="h-3.5 w-3.5 shrink-0" />
                         <span>
                           {existingPlanInvoice
                             ? `Voir Facture (${existingPlanInvoice.invoiceNumber})`
@@ -887,9 +903,9 @@ export const TreatmentPlansView: React.FC = () => {
                         disabled={busyPlanAction}
                         onClick={() => setPendingConfirm({ kind: 'delete-plan', plan: selectedPlan })}
                         title="Supprimer ce devis"
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 dark:border-red-800 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60 disabled:opacity-60"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 dark:border-red-800 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60 disabled:opacity-60 whitespace-nowrap shrink-0"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        <Trash2 className="h-3.5 w-3.5 shrink-0" />
                         <span>Supprimer</span>
                       </button>
                     )}
@@ -1155,36 +1171,39 @@ export const TreatmentPlansView: React.FC = () => {
                       {formatMAD(a.defaultPrice)}
                     </td>
                     {permissions.canManageStaffAndSettings && (
-                      <td className="px-3 py-2.5 text-right whitespace-nowrap space-x-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingCatalogAct(a);
-                            setActForm({
-                              code: a.code,
-                              category: a.category,
-                              name: a.name,
-                              defaultDuration: a.defaultDuration,
-                              minPrice: a.minPrice,
-                              maxPrice: a.maxPrice,
-                              defaultPrice: a.defaultPrice,
-                            });
-                            setShowNewActModal(true);
-                          }}
-                          title="Modifier cet acte du catalogue"
-                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-                        >
-                          <Pencil className="h-3 w-3" />
-                          <span>Modifier</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setPendingConfirm({ kind: 'delete-catalog-act', act: a })}
-                          title="Supprimer cet acte du catalogue"
-                          className="inline-flex items-center gap-1 rounded-md border border-red-200 dark:border-red-800 px-2 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
+                      <td className="px-3 py-2.5 text-right">
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingCatalogAct(a);
+                              setActForm({
+                                code: a.code,
+                                category: a.category,
+                                name: a.name,
+                                defaultDuration: a.defaultDuration,
+                                minPrice: a.minPrice,
+                                maxPrice: a.maxPrice,
+                                defaultPrice: a.defaultPrice,
+                              });
+                              setShowNewActModal(true);
+                            }}
+                            title="Modifier cet acte du catalogue"
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                          >
+                            <Pencil className="h-3 w-3 shrink-0" />
+                            <span>Modifier</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPendingConfirm({ kind: 'delete-catalog-act', act: a })}
+                            aria-label={`Supprimer ${a.name}`}
+                            title="Supprimer cet acte du catalogue"
+                            className="min-h-[28px] min-w-[28px] inline-flex items-center justify-center rounded-md border border-red-200 dark:border-red-800 px-2 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 shrink-0"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
                       </td>
                     )}
                   </tr>
@@ -1207,12 +1226,14 @@ export const TreatmentPlansView: React.FC = () => {
               </h3>
               <button
                 type="button"
+                aria-label="Fermer"
                 onClick={() => {
                   setEditingPlan(null);
                   setShowNewPlanModal(false);
                 }}
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
-                <X className="h-4 w-4 text-slate-400" />
+                <X className="h-4 w-4" />
               </button>
             </div>
             <form onSubmit={handleSavePlan} className="mt-4 space-y-3 text-xs">
@@ -1270,7 +1291,7 @@ export const TreatmentPlansView: React.FC = () => {
                   <span>Option de traitement alternative</span>
                 </label>
               )}
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap-reverse sm:flex-nowrap justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   disabled={savingPlan}
@@ -1278,14 +1299,14 @@ export const TreatmentPlansView: React.FC = () => {
                     setEditingPlan(null);
                     setShowNewPlanModal(false);
                   }}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
                 >
                   Annuler
                 </button>
                 <button
                   type="submit"
                   disabled={savingPlan}
-                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   {savingPlan
                     ? 'Enregistrement...'
@@ -1307,8 +1328,13 @@ export const TreatmentPlansView: React.FC = () => {
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
                 Modifier l&apos;acte du devis
               </h3>
-              <button type="button" onClick={() => setEditingItem(null)}>
-                <X className="h-4 w-4 text-slate-400" />
+              <button
+                type="button"
+                aria-label="Fermer"
+                onClick={() => setEditingItem(null)}
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+              >
+                <X className="h-4 w-4" />
               </button>
             </div>
             <form onSubmit={handleSaveItemEdit} className="mt-4 space-y-3 text-xs">
@@ -1350,7 +1376,7 @@ export const TreatmentPlansView: React.FC = () => {
                   />
                 </div>
               </div>
-              <div className="grid grid-cols-4 gap-2">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 <div>
                   <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Dent</label>
                   <input
@@ -1398,19 +1424,19 @@ export const TreatmentPlansView: React.FC = () => {
                   />
                 </div>
               </div>
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap-reverse sm:flex-nowrap justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   disabled={savingItemEdit}
                   onClick={() => setEditingItem(null)}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
                 >
                   Annuler
                 </button>
                 <button
                   type="submit"
                   disabled={savingItemEdit}
-                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   {savingItemEdit ? 'Enregistrement...' : 'Enregistrer'}
                 </button>
@@ -1432,12 +1458,14 @@ export const TreatmentPlansView: React.FC = () => {
               </h3>
               <button
                 type="button"
+                aria-label="Fermer"
                 onClick={() => {
                   setEditingCatalogAct(null);
                   setShowNewActModal(false);
                 }}
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
-                <X className="h-4 w-4 text-slate-400" />
+                <X className="h-4 w-4" />
               </button>
             </div>
             <form onSubmit={handleSaveCatalogAct} className="mt-4 space-y-3 text-xs">
@@ -1478,7 +1506,7 @@ export const TreatmentPlansView: React.FC = () => {
                 onChange={(e) => setActForm({ ...actForm, name: e.target.value })}
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
               />
-              <div className="grid grid-cols-4 gap-2">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 <input
                   type="number"
                   min={5}
@@ -1510,7 +1538,7 @@ export const TreatmentPlansView: React.FC = () => {
                   className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-2 font-mono"
                 />
               </div>
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap-reverse sm:flex-nowrap justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   disabled={savingAct}
@@ -1518,14 +1546,14 @@ export const TreatmentPlansView: React.FC = () => {
                     setEditingCatalogAct(null);
                     setShowNewActModal(false);
                   }}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
                 >
                   Annuler
                 </button>
                 <button
                   type="submit"
                   disabled={savingAct}
-                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   {savingAct ? 'Enregistrement...' : 'Enregistrer'}
                 </button>
@@ -1559,11 +1587,11 @@ export const TreatmentPlansView: React.FC = () => {
         }
         description={
           pendingConfirm?.kind === 'lock-plan'
-            ? `Le devis ${pendingConfirm.plan.quoteNumber} (${pendingConfirm.plan.patientName}) sera marqué Accepté avec consentement signé et verrouillé.`
+            ? `Le devis ${pendingConfirm.plan.quoteNumber} (${resolvePlanPatientName(pendingConfirm.plan.patientId, pendingConfirm.plan.patientName)}) sera marqué Accepté avec consentement signé et verrouillé.`
             : pendingConfirm?.kind === 'convert-plan'
-            ? `Une facture officielle de ${formatMAD(pendingConfirm.plan.totalAmount)} sera générée pour ${pendingConfirm.plan.patientName}.`
+            ? `Une facture officielle de ${formatMAD(pendingConfirm.plan.totalAmount)} sera générée pour ${resolvePlanPatientName(pendingConfirm.plan.patientId, pendingConfirm.plan.patientName)}.`
             : pendingConfirm?.kind === 'delete-plan'
-            ? `Le devis ${pendingConfirm.plan.quoteNumber} (${pendingConfirm.plan.patientName}) sera supprimé définitivement.`
+            ? `Le devis ${pendingConfirm.plan.quoteNumber} (${resolvePlanPatientName(pendingConfirm.plan.patientId, pendingConfirm.plan.patientName)}) sera supprimé définitivement.`
             : pendingConfirm?.kind === 'delete-item'
             ? `L'acte « ${pendingConfirm.item.actName} » sera retiré du devis ${pendingConfirm.plan.quoteNumber}.`
             : pendingConfirm?.kind === 'delete-catalog-act'

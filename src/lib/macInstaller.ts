@@ -596,6 +596,10 @@ METHODE 2 — Paquet ZIP (1 double-clic) :
 3. Un raccourci "Gestion de cabinet dentaire Dr. Sara Bchi" est cree sur votre Bureau et Menu Demarrer.
 
 URL liee : ${appUrl}
+
+AUTONOMIE & HORS LIGNE :
+- La base de donnees Firebase & le cache hors ligne (100 Mo IndexedDB) sont independants de Google AI Studio.
+- Pour ne jamais dependre d'une URL d'apercu AI Studio, liez le logiciel a votre adresse permanente Firebase Hosting (ex: https://gen-lang-client-0256158545.web.app) ou utilisez l'installateur natif Tauri (.exe / .msi) via PACKAGING-NATIF-OFFLINE.md.
 `;
 
   const blob = buildZipBlob([
@@ -744,7 +748,12 @@ Option 2 (Installeur .app + raccourci sur le Bureau) :
 3. L'application "Gestion de cabinet dentaire Dr. Sara Bchi.app" est copiée dans Applications,
    un raccourci est ajouté sur votre Bureau, et le logiciel démarre sans barre d'adresse.
 
+Compatible Mac Apple Silicon (M1 / M2 / M3 / M4) & Mac Intel.
 URL liée : ${appUrl}
+
+AUTONOMIE & HORS LIGNE :
+- La base Firebase, l'authentification et le cache hors ligne (100 Mo IndexedDB) fonctionnent même lorsque Google AI Studio est fermé.
+- Pour un exécutable macOS Apple Silicon 100 % autonome (.app / .dmg) sans navigateur ni URL distante, compilez le conteneur Tauri v2 avec : npm run native:desktop:mac-m (ou déployez sur https://gen-lang-client-0256158545.web.app).
 `;
 
   const blob = buildZipBlob([

@@ -117,6 +117,7 @@
       "type": "object",
       "properties": {
         "patientId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "parentActId": { "type": "string", "maxLength": 128 },
         "date": { "type": "string", "maxLength": 30 },
         "realizationDate": { "type": "string", "maxLength": 30 },
         "practitionerId": { "type": "string", "maxLength": 128 },

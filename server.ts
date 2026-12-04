@@ -733,6 +733,11 @@ async function startServer() {
     });
   });
 
+  function isCookieCheckRedirect(status: number, location: string | null): boolean {
+    if (status < 300 || status >= 400) return false;
+    return (location || '').toLowerCase().includes('__cookie_check');
+  }
+
   function isAuthProxyRedirect(status: number, location: string | null): boolean {
     if (status < 300 || status >= 400) return false;
     const normalized = (location || '').toLowerCase();
@@ -744,63 +749,194 @@ async function startServer() {
     );
   }
 
-  app.get('/api/deployment-status', async (_req, res) => {
+  async function probePublicPwaOrigin(originUrl: string): Promise<{
+    url: string;
+    reachable: boolean;
+    status: number | null;
+    redirectedToAuth: boolean;
+    cookieCheckRequired: boolean;
+    hasManifest: boolean;
+    redirectLocation: string | null;
+  }> {
+    const normalizedOrigin = originUrl.replace(/\/+$/, '');
+    if (normalizedOrigin.includes('://ais-dev-')) {
+      return {
+        url: normalizedOrigin,
+        reachable: false,
+        status: 401,
+        redirectedToAuth: true,
+        cookieCheckRequired: true,
+        hasManifest: false,
+        redirectLocation: null,
+      };
+    }
+
+    try {
+      const resp = await fetch(`${normalizedOrigin}/`, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(4000),
+      });
+      const redirectLocation = resp.headers.get('location') || null;
+      const cookieCheckRequired = isCookieCheckRedirect(resp.status, redirectLocation);
+      const redirectedToAuth = isAuthProxyRedirect(resp.status, redirectLocation);
+      const htmlOk = !redirectedToAuth && resp.status >= 200 && resp.status < 300;
+
+      let hasManifest = false;
+      if (htmlOk) {
+        try {
+          const manifestResp = await fetch(`${normalizedOrigin}/manifest.webmanifest`, {
+            method: 'GET',
+            redirect: 'manual',
+            signal: AbortSignal.timeout(3000),
+          });
+          const ct = (manifestResp.headers.get('content-type') || '').toLowerCase();
+          hasManifest =
+            manifestResp.ok && (ct.includes('manifest') || ct.includes('json'));
+        } catch {
+          hasManifest = false;
+        }
+      }
+
+      return {
+        url: normalizedOrigin,
+        reachable: htmlOk,
+        status: resp.status,
+        redirectedToAuth,
+        cookieCheckRequired,
+        hasManifest,
+        redirectLocation,
+      };
+    } catch {
+      return {
+        url: normalizedOrigin,
+        reachable: false,
+        status: null,
+        redirectedToAuth: false,
+        cookieCheckRequired: false,
+        hasManifest: false,
+        redirectLocation: null,
+      };
+    }
+  }
+
+  app.get('/api/deployment-status', async (req, res) => {
     const currentUrl = (process.env.APP_URL || '').trim();
     const sharedUrl = currentUrl.includes('://ais-dev-')
       ? currentUrl.replace('://ais-dev-', '://ais-pre-')
       : currentUrl;
+    const firebaseHostingUrl = firebaseConfig.projectId
+      ? `https://${firebaseConfig.projectId}.web.app`
+      : '';
 
-    if (!sharedUrl) {
-      res.json({
-        currentUrl,
-        sharedUrl: '',
-        isSharedLive: false,
-        sharedHttpStatus: null,
-        redirectedToAuth: false,
-        redirectLocation: null,
-      });
-      return;
-    }
+    const rawTargetParam = typeof req.query.targetUrl === 'string' ? req.query.targetUrl.trim() : '';
 
-    if (!currentUrl.includes('://ais-dev-') && !currentUrl.includes('://ais-pre-')) {
-      res.json({
-        currentUrl,
-        sharedUrl,
-        isSharedLive: true,
-        sharedHttpStatus: 200,
-        redirectedToAuth: false,
-        redirectLocation: null,
-      });
-      return;
-    }
+    const [sharedProbe, firebaseProbe, targetProbe] = await Promise.all([
+      (async () => {
+        if (!sharedUrl) {
+          return {
+            isSharedLive: false,
+            sharedHttpStatus: null as number | null,
+            redirectedToAuth: false,
+            cookieCheckRequired: false,
+            redirectLocation: null as string | null,
+          };
+        }
+        if (!currentUrl.includes('://ais-dev-') && !currentUrl.includes('://ais-pre-')) {
+          return {
+            isSharedLive: true,
+            sharedHttpStatus: 200,
+            redirectedToAuth: false,
+            cookieCheckRequired: false,
+            redirectLocation: null as string | null,
+          };
+        }
+        try {
+          const checkResp = await fetch(`${sharedUrl.replace(/\/+$/, '')}/api/health`, {
+            method: 'GET',
+            redirect: 'manual',
+            signal: AbortSignal.timeout(3500),
+          });
+          const redirectLocation = checkResp.headers.get('location') || null;
+          const cookieCheckRequired = isCookieCheckRedirect(checkResp.status, redirectLocation);
+          const redirectedToAuth = isAuthProxyRedirect(checkResp.status, redirectLocation);
+          const isLive = !redirectedToAuth && checkResp.status >= 200 && checkResp.status < 300;
+          return {
+            isSharedLive: isLive,
+            sharedHttpStatus: checkResp.status,
+            redirectedToAuth,
+            cookieCheckRequired,
+            redirectLocation,
+          };
+        } catch {
+          return {
+            isSharedLive: false,
+            sharedHttpStatus: null as number | null,
+            redirectedToAuth: false,
+            cookieCheckRequired: false,
+            redirectLocation: null as string | null,
+          };
+        }
+      })(),
+      firebaseHostingUrl
+        ? probePublicPwaOrigin(firebaseHostingUrl)
+        : Promise.resolve(null),
+      (async () => {
+        if (!rawTargetParam) return null;
+        try {
+          const parsed = new URL(rawTargetParam);
+          if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+          if (
+            firebaseHostingUrl &&
+            parsed.origin.toLowerCase() === firebaseHostingUrl.toLowerCase()
+          ) {
+            return null; // Reuses firebaseProbe below
+          }
+          const ssrfError = await validateExternalWebhookTarget(parsed);
+          if (ssrfError) return null;
+          return await probePublicPwaOrigin(parsed.origin);
+        } catch {
+          return null;
+        }
+      })(),
+    ]);
 
-    try {
-      const checkResp = await fetch(`${sharedUrl.replace(/\/+$/, '')}/api/health`, {
-        method: 'GET',
-        redirect: 'manual',
-        signal: AbortSignal.timeout(3500),
-      });
-      const redirectLocation = checkResp.headers.get('location') || null;
-      const redirectedToAuth = isAuthProxyRedirect(checkResp.status, redirectLocation);
-      const isLive = !redirectedToAuth && checkResp.status >= 200 && checkResp.status < 300;
-      res.json({
-        currentUrl,
-        sharedUrl,
-        isSharedLive: isLive,
-        sharedHttpStatus: checkResp.status,
-        redirectedToAuth,
-        redirectLocation,
-      });
-    } catch {
-      res.json({
-        currentUrl,
-        sharedUrl,
-        isSharedLive: false,
-        sharedHttpStatus: null,
-        redirectedToAuth: false,
-        redirectLocation: null,
-      });
-    }
+    const resolvedTargetCheck =
+      rawTargetParam &&
+      firebaseProbe &&
+      rawTargetParam.replace(/\/+$/, '').toLowerCase() === firebaseHostingUrl.toLowerCase()
+        ? {
+            url: firebaseProbe.url,
+            reachable: firebaseProbe.reachable,
+            status: firebaseProbe.status,
+            redirectedToAuth: firebaseProbe.redirectedToAuth,
+            cookieCheckRequired: firebaseProbe.cookieCheckRequired,
+            hasManifest: firebaseProbe.hasManifest,
+          }
+        : targetProbe
+        ? {
+            url: targetProbe.url,
+            reachable: targetProbe.reachable,
+            status: targetProbe.status,
+            redirectedToAuth: targetProbe.redirectedToAuth,
+            cookieCheckRequired: targetProbe.cookieCheckRequired,
+            hasManifest: targetProbe.hasManifest,
+          }
+        : null;
+
+    res.json({
+      currentUrl,
+      sharedUrl,
+      isSharedLive: sharedProbe.isSharedLive,
+      sharedHttpStatus: sharedProbe.sharedHttpStatus,
+      redirectedToAuth: sharedProbe.redirectedToAuth,
+      cookieCheckRequired: sharedProbe.cookieCheckRequired,
+      redirectLocation: sharedProbe.redirectLocation,
+      firebaseHostingUrl,
+      isFirebaseHostingLive: Boolean(firebaseProbe?.reachable),
+      firebaseHttpStatus: firebaseProbe?.status ?? null,
+      targetCheck: resolvedTargetCheck,
+    });
   });
 
   app.get('/api/sms/status', (_req, res) => {

@@ -1,160 +1,148 @@
-# Structure Complète & Guide de Packaging Natif Hors Ligne — Gestion de cabinet dentaire Dr. Sara Bchi
-
-Ce guide présente l'architecture complète et les fichiers prêts à compiler pour transformer **Gestion de cabinet dentaire Dr. Sara Bchi (PWA)** en applications natives installables sur **Windows, macOS, Android et iOS**, tout en garantissant rapidité, synchronisation temps réel, connectivité totale et sécurité maximale.
+# Plan de Déploiement Multi-Plateforme & Indépendance Totale (Hors Google AI Studio)
+**Logiciel :** Gestion de cabinet dentaire Dr. Sara Bchi  
+**Plateformes cibles :** iOS (iPhone / iPad) · Android · Windows 10/11 (`.exe` / `.msi`) · Mac Apple Silicon version M1/M2/M3/M4 (`.app` / `.dmg`)
 
 ---
 
-## 1. Structure Complète des Dossiers
+## 1. Pourquoi le logiciel continue à fonctionner même si Google AI Studio est fermé
 
-```text
-/
-├── dist/                                   # Bundle Vite optimisé (généré par `npm run build`)
-├── public/                                 # Icônes PWA (pwa-512x512.png, apple-touch-icon.png, icon.svg)
-├── server.ts                               # Backend Express sécurisé (en-têtes HTTP, CORS natif, /api/health, /api/sms/send)
-├── firestore.rules                         # Règles RBAC serveur zéro-confiance
-├── .env.example                            # Modèle de variables (TWILIO_*, SMS_WEBHOOK_*, VITE_API_BASE_URL)
-├── PACKAGING-NATIF-OFFLINE.md              # Ce guide complet
-└── native-packaging/
-    ├── tauri/                              # 🖥️ Bureau Natif : Windows (.exe / .msi) & macOS (.app / .dmg)
-    │   ├── tauri.conf.json                 # Configuration Tauri v2, CSP stricte, bundle & fenêtre
-    │   ├── Cargo.toml                      # Manifeste Rust + tauri-plugin-single-instance
-    │   ├── build.rs                        # Script de compilation Tauri v2
-    │   ├── capabilities/
-    │   │   └── default.json                # Permissions minimales de fenêtre (moindre privilège)
-    │   └── src/
-    │       ├── main.rs                     # Point d'entrée binaire Windows/macOS
-    │       └── lib.rs                      # Initialisation Tauri & focus instance unique
-    └── capacitor/                          # 📱 Mobile Natif : Android (.apk / .aab) & iOS (.ipa)
-        ├── capacitor.config.ts             # Configuration TypeScript Capacitor (HTTPS strict, plugins, sécurité)
-        ├── package.native.json             # Dépendances mobiles isolées (@capacitor/android, ios, camera, network...)
-        ├── android-permissions.xml         # Permissions caméra, réseau & fichiers pour AndroidManifest.xml
-        └── ios-info-plist-keys.xml         # Clés de confidentialité caméra/fichiers pour Info.plist
+1. **Base de données & Authentification indépendantes (`gen-lang-client-0256158545`)** :
+   - Les postes du cabinet et les téléphones dialoguent **directement** avec Google Cloud Firebase (`firestore.googleapis.com` et `identitytoolkit.googleapis.com`), **jamais** à travers Google AI Studio.
+   - Si Google AI Studio est fermé, la base clinique, les comptes staff et la synchronisation temps réel continuent sans interruption.
+2. **Cache Hors Ligne 100 Mo (`IndexedDB`) + Service Worker (`csv` inclus)** :
+   - `src/lib/firebase.ts` active `persistentLocalCache` (100 Mo). En cas de coupure Internet, les modifications restent consultables et modifiables puis se synchronisent automatiquement au retour du réseau.
+   - `vite.config.ts` pré-cache l'interface et les **11 archives CSV** dans le Service Worker pour démarrer hors ligne.
+3. **Apps Natives Embarquées (Tauri v2 Desktop & Capacitor Mobile)** :
+   - Le dossier `/dist` est **copié à l'intérieur** des installateurs Windows (`.exe`/`.msi`), Mac version M (`.app`/`.dmg`), Android (`.apk`/`.aab`) et iOS (`.ipa`). Aucune URL `ais-dev-...` ou `ais-pre-...` n'est nécessaire au démarrage.
+4. **URL Backend API optionnelle configurable** :
+   - Les PDF, impressions A4, appels `tel:`, liens `sms:` et WhatsApp `wa.me` fonctionnent **sans serveur Express**.
+   - Si vous utilisez la passerelle serveur Twilio / Meta Cloud API, vous pouvez renseigner une URL serveur autonome dans *Paramètres → Diagnostic Réseau → URL Serveur API Backend autonome* (ou via `VITE_API_BASE_URL`).
+
+---
+
+## 2. Étape 0 (Recommandée) : Déploiement Web Autonome Permanent (Hors AI Studio)
+
+Ce projet contient déjà `firebase.json` et `.firebaserc` configurés pour votre projet `gen-lang-client-0256158545`.
+
+```bash
+# 1. Compiler l'application complète (/dist)
+npm install
+npm run build
+
+# 2. Se connecter à Firebase (1 seule fois)
+npx firebase-tools login
+
+# 3. Déployer le site permanent + les règles de sécurité Firestore
+npx firebase-tools deploy --only hosting,firestore:rules
 ```
 
----
+- **Adresse permanente obtenue :** `https://gen-lang-client-0256158545.web.app` (et `.firebaseapp.com`).
+- Cette URL reste active 24h/24 **même si Google AI Studio est fermé**.
+- *(Optionnel pour SMS Twilio / Meta Webhook 24h/24)* : déployez `server.ts` sur **Google Cloud Run** (`gcloud run deploy dentaflow-api --source . --region europe-west1 --allow-unauthenticated`) puis collez son URL dans *Paramètres → Diagnostic Réseau → URL Serveur API Backend autonome*.
 
-## 2. Architecture : Rapide, Synchronisée, Connectée et 100 % Sécurisée
-
-1. **Rapide (Démarrage instantané & découpage de code)** :
-   - `vite.config.ts` sépare automatiquement les bibliothèques critiques (`vendor-react`, `vendor-firebase`, `vendor-pdf`, `vendor-ui`) pour un démarrage ultra-rapide dans les WebViews Tauri/Capacitor et un cache incrémental efficace.
-   - L'interface complète (`dist/`) est embarquée localement dans l'exécutable : **0 ms de latence réseau au lancement**, même sans Internet.
-
-2. **Synchronisée & Hors Ligne (IndexedDB + Reprise automatique)** :
-   - `src/lib/firebase.ts` active `persistentLocalCache` + `persistentMultipleTabManager` avec un quota local étendu à **100 Mo** dans IndexedDB.
-   - Tous les dossiers patients, rendez-vous, actes, devis, factures et paiements sont consultables et modifiables hors ligne.
-   - Dès le retour du réseau ou le retour au premier plan de l'application, `resyncFirestoreNetwork()` réactive le réseau Firestore et purge automatiquement les écritures en attente (`waitForPendingWrites`).
-   - Sur le Web PWA, le Service Worker Workbox (`vite-plugin-pwa`) met en cache tous les assets statiques et notifie automatiquement les mises à jour disponibles.
-
-3. **Totalement Connectée (Temps réel + API Backend)** :
-   - Les écouteurs `onSnapshot` synchronisent instantanément l'équipe entre postes Windows/Mac et tablettes/téléphones iOS/Android.
-   - Pour les appels backend (`/api/health`, `/api/sms/status`, `/api/sms/send`) depuis les paquets natifs, définissez `VITE_API_BASE_URL` dans `.env.local` avant `npm run build` (voir section 3).
-
-4. **100 % Sécurisée (Zéro-Confiance Client, Natif & Serveur)** :
-   - **RBAC strict** : contrôle d'accès par rôle (`titulaire`, `collaborateur`, `secretaire`, `assistant`) appliqué côté logique (`ClinicContext` + `canAccessSection`) **et** côté base (`firestore.rules`).
-   - **API protégée** : `/api/sms/send` vérifie systématiquement le jeton Firebase `Authorization: Bearer <ID_TOKEN>` et `server.ts` applique des en-têtes de sécurité (`X-Content-Type-Options`, `Permissions-Policy`, `Referrer-Policy`, `HSTS`) ainsi qu'une liste blanche CORS limitée aux schémas natifs officiels (`tauri://localhost`, `http://tauri.localhost`, `capacitor://localhost`, `https://localhost`).
-   - **Tauri v2 durci** : `withGlobalTauri: false`, `object-src 'none'`, `base-uri 'self'`, `capabilities/default.json` limité à `core:default`.
-   - **Capacitor durci** : `cleartext: false`, `allowMixedContent: false`, `webContentsDebuggingEnabled: false`.
-
----
-
-## 3. Configuration Préalable (Variables & Firebase)
-
-### A. Connecter les builds natifs à votre serveur backend (`.env.local`)
-À la racine du projet, créez un fichier `.env.local` avant de lancer `npm run build` pour que les apps Windows, macOS, Android et iOS pointent vers votre serveur Express :
-```env
-VITE_API_BASE_URL="https://ais-pre-tsq472ukkgzhv2xqsfuqx5-1005453407597.europe-west2.run.app"
-```
-
-### B. Domaines autorisés dans Firebase Authentication
+### Domaines à autoriser dans Firebase Authentication (1 seule fois)
 Dans **Console Firebase → Authentication → Settings → Authorized domains**, vérifiez la présence de :
+- `gen-lang-client-0256158545.web.app` & `gen-lang-client-0256158545.firebaseapp.com`
 - `tauri.localhost` *(Windows Tauri)*
 - `localhost` *(Capacitor Android/iOS & dev local)*
-- Votre domaine Cloud Run (`ais-pre-...run.app`)
-
-> **Authentification recommandée sur bureau/mobile** : utilisez la connexion **Identifiant & Mot de passe** (gérée dans *Équipe & Accès*) pour une fiabilité totale dans toutes les WebViews natives, même hors ligne après la première session.
 
 ---
 
-## 4. Packaging Bureau avec Tauri v2 (Windows & macOS)
+## 3. Plan de Déploiement Mobile — iOS & Android
 
-### Prérequis Système
-- **Node.js 20+** et **Rust / Cargo** (`https://rustup.rs`)
-- **CLI Tauri v2** : `npm install -g @tauri-apps/cli@^2`
-- **Windows 10/11** : Visual Studio C++ Build Tools (*Développement Desktop en C++*) + Microsoft Edge WebView2 Runtime.
-- **macOS** : Xcode Command Line Tools (`xcode-select --install`).
+### Option A — Déploiement Instantané PWA (Sans App Store / Play Store, 2 minutes)
+Utilisez l'adresse permanente `https://gen-lang-client-0256158545.web.app` (jamais `ais-dev-...`) :
+- **iOS (iPhone / iPad) :** Ouvrir dans **Safari** → bouton **Partager** → **Sur l'écran d'accueil** → **Ajouter**.
+- **Android :** Ouvrir dans **Google Chrome** → menu **⋮** → **Installer l'application**.
 
-### Commandes de Compilation
+### Option B — Application Native Installable (`.apk`/`.aab` Android & `.ipa` iOS via Capacitor)
+
+#### Prérequis
+- **Android :** Android Studio (SDK 34+, JDK 17).
+- **iOS :** Un Mac avec **Xcode 15+**, CocoaPods (`brew install cocoapods`) et un compte Apple Developer.
+
+#### 1) Préparer & synchroniser le projet mobile
 ```bash
-# 1. Compiler le bundle frontend optimisé dans /dist
+# Optionnel : si vous avez un serveur API Cloud Run pour Twilio/Meta
+# echo 'VITE_API_BASE_URL="https://votre-api-cloud-run.run.app"' > .env.local
+
 npm install
-npm run build
-
-# 2. Générer les icônes natives (.ico Windows, .icns macOS, PNG)
-cd native-packaging/tauri
-tauri icon ../../public/pwa-512x512.png
-
-# 3. Tester en local (facultatif)
-tauri dev
-
-# 4. Générer les installateurs natifs de production
-tauri build
+npm run native:mobile
 ```
+*(Sur Windows pour Android uniquement : `npm run native:mobile:win`)*
 
-### Fichiers Générés
-- **Windows** :
-  - `native-packaging/tauri/target/release/bundle/nsis/Gestion de cabinet dentaire Dr. Sara Bchi_1.0.0_x64-setup.exe`
-  - `native-packaging/tauri/target/release/bundle/msi/Gestion de cabinet dentaire Dr. Sara Bchi_1.0.0_x64_en-US.msi`
-- **macOS** :
-  - `native-packaging/tauri/target/release/bundle/macos/Gestion de cabinet dentaire Dr. Sara Bchi.app`
-  - `native-packaging/tauri/target/release/bundle/dmg/Gestion de cabinet dentaire Dr. Sara Bchi_1.0.0_aarch64.dmg` *(ou `_x64.dmg` ; utilisez `tauri build --target universal-apple-darwin` pour un DMG universel).*
+#### 2) Permissions natives à vérifier (après `cap add`)
+- **Android :** fusionner `native-packaging/capacitor/android-permissions.xml` dans `native-packaging/capacitor/android/app/src/main/AndroidManifest.xml` (caméra scanner documents + réseau).
+- **iOS :** fusionner `native-packaging/capacitor/ios-info-plist-keys.xml` dans `native-packaging/capacitor/ios/App/App/Info.plist` (`NSCameraUsageDescription`, `NSPhotoLibraryUsageDescription`, `NSPhotoLibraryAddUsageDescription`).
+
+#### 3) Compiler & distribuer sur Android
+```bash
+npm --prefix native-packaging/capacitor run cap:open:android
+```
+Dans **Android Studio** :
+- **Installation directe sur tablettes/téléphones du cabinet :** *Build → Build Bundle(s) / APK(s) → Build APK(s)* → installez le fichier `.apk` généré.
+- **Google Play Store :** *Build → Generate Signed Bundle / APK → Android App Bundle (`.aab`)*.
+
+#### 4) Compiler & distribuer sur iOS (sur Mac uniquement)
+```bash
+npm --prefix native-packaging/capacitor run cap:open:ios
+```
+Dans **Xcode** :
+1. Sélectionnez la cible **App → Signing & Capabilities**, choisissez votre *Team* Apple Developer et l'identifiant `ma.dentaflow.pro`.
+2. **Test / Installation directe sur iPhone/iPad :** branchez l'appareil en USB et cliquez sur **Run (▶)**, ou **Product → Archive → Distribute App → Ad Hoc / Enterprise** pour générer le `.ipa`.
+3. **TestFlight / App Store :** **Product → Archive → Distribute App → App Store Connect**.
 
 ---
 
-## 5. Packaging Mobile avec Capacitor (Android & iOS)
+## 4. Plan de Déploiement Desktop — Windows & Mac version M (Apple Silicon)
 
-Le dossier `/native-packaging/capacitor/` contient `capacitor.config.ts` et `package.native.json` pour isoler les SDK mobiles du projet web principal.
-
-### Prérequis Système
-- **Android** : Android Studio (SDK Platform 34+, JDK 17+).
-- **iOS (macOS requis)** : Xcode 15+, CocoaPods (`brew install cocoapods`), compte Apple Developer.
-
-### Initialisation & Synchronisation
-```bash
-# 1. Compiler /dist avec l'URL API si configurée dans .env.local
+### A. Logiciel Installable Windows 10 / 11 (`.exe` / `.msi`)
+Sur un PC Windows équipé de **Node.js 20+**, **Rust** (`https://rustup.rs`) et **Visual Studio C++ Build Tools** :
+```powershell
 npm install
-npm run build
-
-# 2. Initialiser le workspace Capacitor
-cd native-packaging/capacitor
-cp package.native.json package.json
-npm install
-
-# 3. Créer les projets natifs Android & iOS (à faire une seule fois)
-npx cap add android
-npx cap add ios   # Sur macOS uniquement
+npm run native:desktop:win
 ```
+**Installateurs générés (100 % hors ligne, aucun navigateur requis) :**
+- `native-packaging/tauri/target/release/bundle/nsis/Gestion de cabinet dentaire Dr. Sara Bchi_1.0.0_x64-setup.exe`
+- `native-packaging/tauri/target/release/bundle/msi/Gestion de cabinet dentaire Dr. Sara Bchi_1.0.0_x64_en-US.msi`
 
-### Permissions Natives à Appliquer
-- **Android** : ajoutez le contenu de `native-packaging/capacitor/android-permissions.xml` dans `native-packaging/capacitor/android/app/src/main/AndroidManifest.xml` (avant `<application>`).
-- **iOS** : ajoutez le contenu de `native-packaging/capacitor/ios-info-plist-keys.xml` dans `native-packaging/capacitor/ios/App/App/Info.plist`.
-
-### Générer `.apk` / `.aab` (Android) et `.ipa` (iOS)
-```bash
-# À exécuter après chaque modification du code web
-cd native-packaging/capacitor
-npm run cap:sync
-
-# Ouvrir dans Android Studio pour générer APK/AAB ou installer en USB
-npm run cap:open:android
-
-# Ouvrir dans Xcode (macOS) pour signer, tester sur iPhone/iPad ou archiver (.ipa)
-npm run cap:open:ios
-```
+*(Alternative rapide sans compilation : ouvrir `https://gen-lang-client-0256158545.web.app` dans Edge/Chrome → Installer l'application, ou utiliser le bouton « Installer Desktop / Mobile » dans l'application.)*
 
 ---
 
-## 6. Vérification & Dépannage Rapide
+### B. Logiciel Installable Mac version M1 / M2 / M3 / M4 (`.app` / `.dmg`)
+Sur un Mac Apple Silicon équipé de **Xcode Command Line Tools** (`xcode-select --install`), **Node.js 20+** et **Rust** (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`) :
 
-- **Mode Hors Ligne & Cache** : après une première connexion réussie avec un rôle actif, l'application démarre hors ligne grâce à `dist/` embarqué et IndexedDB (100 Mo). Les modifications locales affichent l'indicateur de synchronisation puis sont envoyées automatiquement au retour d'Internet.
-- **Impressions & Exports PDF/CSV** : sur Windows/macOS, l'impression A4 utilise le dialogue système natif ; sur mobile, les exports CSV et documents PDF sont générés localement via `jsPDF`.
-- **Mises à jour** : mettez à jour `"version"` dans `tauri.conf.json`, `Cargo.toml` et `package.native.json`, puis relancez `npm run build` et `tauri build` / `npm run cap:sync`.
+1. **Build natif dédié Mac Apple Silicon (M1 / M2 / M3 / M4 — ARM64) :**
+```bash
+npm install
+npm run native:desktop:mac-m
+```
+**Fichiers générés :**
+- `native-packaging/tauri/target/aarch64-apple-darwin/release/bundle/macos/Gestion de cabinet dentaire Dr. Sara Bchi.app`
+- `native-packaging/tauri/target/aarch64-apple-darwin/release/bundle/dmg/Gestion de cabinet dentaire Dr. Sara Bchi_1.0.0_aarch64.dmg`
+
+2. **Build Mac Universel (Apple Silicon M1–M4 + Mac Intel dans un seul `.dmg`) :**
+```bash
+npm run native:desktop:mac-universal
+```
+**Fichier généré :**
+- `native-packaging/tauri/target/universal-apple-darwin/release/bundle/dmg/Gestion de cabinet dentaire Dr. Sara Bchi_1.0.0_universal.dmg`
+
+3. **Installation sur les Mac du cabinet :**
+   - Ouvrez le `.dmg` et glissez **Gestion de cabinet dentaire Dr. Sara Bchi.app** dans **Applications**.
+   - Pour une diffusion interne sans notarisation Apple Payante, si macOS Gatekeeper affiche « développeur non identifié » : exécutez une seule fois dans Terminal :
+     ```bash
+     xattr -dr com.apple.quarantine "/Applications/Gestion de cabinet dentaire Dr. Sara Bchi.app"
+     ```
+   - *(Alternative instantanée macOS 100 % Apple)* : ouvrez `https://gen-lang-client-0256158545.web.app` dans **Safari** → menu **Fichier → Ajouter au Dock…**.
+
+---
+
+## 5. Vérification & Commandes de Contrôle
+
+```bash
+# Vérifier la cohérence TypeScript, ESLint, Firestore Rules, données CSV et config native
+npm run verify
+npm run native:check
+```

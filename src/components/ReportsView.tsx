@@ -62,6 +62,7 @@ export const ReportsView: React.FC = () => {
     expenses,
     clinicSettings,
     staffProfile,
+    patientFinancialsByPatient,
     fetchClinicalNotesForExport,
     logActivity,
     showToast,
@@ -312,25 +313,27 @@ export const ReportsView: React.FC = () => {
       }));
   }, [filteredExpenses, totalExpenses]);
 
-  const invoicesForPdf: FinancialInvoiceRow[] = useMemo(
-    () =>
-      [...activeInvoices]
-        .sort((a, b) => (b.issueDate || '').localeCompare(a.issueDate || ''))
-        .map((inv) => {
-          const totalPaid = Number(inv.paidAmount || 0) + Number(inv.insurancePaidAmount || 0);
-          return {
-            invoiceNumber: inv.invoiceNumber,
-            issueDate: inv.issueDate,
-            patientName: inv.patientName,
-            insuranceType: inv.insuranceType || 'Aucune',
-            totalAmount: inv.totalAmount,
-            paidAmount: totalPaid,
-            remainingAmount: Math.max(0, inv.totalAmount - totalPaid),
-            status: inv.status,
-          };
-        }),
-    [activeInvoices]
-  );
+  const invoicesForPdf: FinancialInvoiceRow[] = useMemo(() => {
+    const patientById = new Map(patients.map((p) => [p.id, p]));
+    return [...activeInvoices]
+      .sort((a, b) => (b.issueDate || '').localeCompare(a.issueDate || ''))
+      .map((inv) => {
+        const totalPaid = Number(inv.paidAmount || 0) + Number(inv.insurancePaidAmount || 0);
+        const pat = patientById.get(inv.patientId);
+        const livePatientName =
+          pat?.fullName || (pat ? `${pat.firstName || ''} ${pat.lastName || ''}`.trim() : '') || inv.patientName;
+        return {
+          invoiceNumber: inv.invoiceNumber,
+          issueDate: inv.issueDate,
+          patientName: livePatientName,
+          insuranceType: inv.insuranceType || 'Aucune',
+          totalAmount: inv.totalAmount,
+          paidAmount: totalPaid,
+          remainingAmount: Math.max(0, inv.totalAmount - totalPaid),
+          status: inv.status,
+        };
+      });
+  }, [activeInvoices, patients]);
 
   const topClinicalActs = useMemo(() => {
     const map: Record<string, { name: string; count: number; total: number }> = {};
@@ -436,15 +439,6 @@ export const ReportsView: React.FC = () => {
       'Statut Dossier',
     ];
 
-    const billingByPatient = new Map<string, { billed: number; paid: number }>();
-    for (const inv of invoices) {
-      if (inv.status === 'Annulée') continue;
-      const prev = billingByPatient.get(inv.patientId) || { billed: 0, paid: 0 };
-      prev.billed += Number(inv.totalAmount || 0);
-      prev.paid += Number(inv.paidAmount || 0) + Number(inv.insurancePaidAmount || 0);
-      billingByPatient.set(inv.patientId, prev);
-    }
-
     const lastAptByPatient = new Map<string, string>();
     for (const apt of appointments) {
       if (apt.status === 'Annulé') continue;
@@ -480,11 +474,9 @@ export const ReportsView: React.FC = () => {
         medicalFlags.push(p.alertSummary);
       }
 
-      const invStats = billingByPatient.get(p.id);
-      const totalBilledVal = invStats ? invStats.billed : Number(p.totalBilled || 0);
-      const remainingVal = invStats
-        ? Math.max(0, invStats.billed - invStats.paid)
-        : Number(p.remainingDue || 0);
+      const fin = patientFinancialsByPatient.get(p.id);
+      const totalBilledVal = fin ? fin.totalBilled : Number(p.totalBilled || 0);
+      const remainingVal = fin ? fin.patientBalanceDue : Number(p.remainingDue || 0);
       const lastApt = p.lastAppointmentDate || lastAptByPatient.get(p.id) || '';
 
       return [
@@ -850,14 +842,14 @@ export const ReportsView: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative flex items-center">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+          <div className="relative flex items-center w-full sm:w-auto">
             <Calendar className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500 absolute left-3.5 pointer-events-none" />
             <select
               aria-label="Filtrer par période mensuelle"
               value={selectedMonth}
               onChange={(e) => setSelectedMonth(e.target.value)}
-              className="rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 pl-9 pr-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 shadow-[0_1px_4px_rgba(15,23,42,0.04)] focus:border-sky-500 focus:outline-none"
+              className="w-full sm:w-auto min-w-0 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 pl-9 pr-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 shadow-[0_1px_4px_rgba(15,23,42,0.04)] focus:border-sky-500 focus:outline-none"
             >
               <option value="all">Vue globale (Cumul)</option>
               {availableMonths.map((mk) => (
@@ -886,9 +878,9 @@ export const ReportsView: React.FC = () => {
                 showToast(`Bilan CSV sécurisé exporté (${res.rowCount} mois).`, 'success');
               });
             }}
-            className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 shadow-[0_1px_4px_rgba(15,23,42,0.04)] whitespace-nowrap"
+            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 shadow-[0_1px_4px_rgba(15,23,42,0.04)] whitespace-nowrap"
           >
-            <FileSpreadsheet className="h-3.5 w-3.5" />
+            <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" />
             <span>Export CSV</span>
           </button>
 
@@ -896,9 +888,9 @@ export const ReportsView: React.FC = () => {
             type="button"
             onClick={handleExportPdf}
             disabled={isExportingPdf}
-            className="inline-flex items-center gap-1.5 rounded-full bg-[#1598C7] hover:bg-[#1082AC] px-4 py-2 text-xs font-semibold text-white shadow-sm disabled:opacity-60 whitespace-nowrap"
+            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 rounded-full bg-[#1598C7] hover:bg-[#1082AC] px-4 py-2 text-xs font-semibold text-white shadow-sm disabled:opacity-60 whitespace-nowrap"
           >
-            <FileDown className="h-3.5 w-3.5" />
+            <FileDown className="h-3.5 w-3.5 shrink-0" />
             <span>{isExportingPdf ? 'Génération...' : 'Exporter en PDF'}</span>
           </button>
         </div>
@@ -1043,7 +1035,7 @@ export const ReportsView: React.FC = () => {
                 </button>
               ))}
 
-              <div className="ml-1 flex items-center rounded-full border border-slate-200 dark:border-slate-700 p-0.5 text-[11px]">
+              <div className="sm:ml-1 flex items-center rounded-full border border-slate-200 dark:border-slate-700 p-0.5 text-[11px]">
                 <button
                   type="button"
                   onClick={() => setMonthlyDisplayMode('chart')}

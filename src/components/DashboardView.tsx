@@ -164,6 +164,7 @@ export const DashboardView: React.FC = () => {
     actsCatalog,
     invoices,
     payments,
+    patientFinancialsByPatient,
     recalls,
     expenses,
     labOrders,
@@ -250,6 +251,17 @@ export const DashboardView: React.FC = () => {
       setListTab('today');
     }
   }, [permissions.canManageRecalls, listTab]);
+
+  const patientById = useMemo(
+    () => new Map(patients.map((p) => [p.id, p])),
+    [patients]
+  );
+
+  const resolvePatientName = (patientId: string, fallbackName: string) => {
+    const pat = patientById.get(patientId);
+    if (!pat) return fallbackName;
+    return pat.fullName || `${pat.firstName || ''} ${pat.lastName || ''}`.trim() || fallbackName;
+  };
 
   const today = todayISO();
   const currentMonth = today.slice(0, 7);
@@ -343,25 +355,11 @@ export const DashboardView: React.FC = () => {
 
   const unpaidPatientBalances = useMemo(() => {
     let totalDue = 0;
-    const csvInvoicedByPatient = new Map<string, number>();
-    for (const inv of invoices) {
-      if (inv.status === 'Annulée') continue;
-      totalDue += Math.max(0, Number(inv.patientShare || 0) - Number(inv.paidAmount || 0));
-      if (inv.isCsvArchive) {
-        csvInvoicedByPatient.set(
-          inv.patientId,
-          (csvInvoicedByPatient.get(inv.patientId) || 0) + Number(inv.totalAmount || 0)
-        );
-      }
-    }
-    for (const pat of patients) {
-      if (pat.isCsvArchive && typeof pat.remainingDue === 'number' && pat.remainingDue > 0) {
-        const csvInvoiced = csvInvoicedByPatient.get(pat.id) || 0;
-        totalDue += Math.max(0, pat.remainingDue - csvInvoiced);
-      }
-    }
-    return totalDue;
-  }, [invoices, patients]);
+    patientFinancialsByPatient.forEach((summary) => {
+      totalDue += summary.patientBalanceDue;
+    });
+    return Math.round(totalDue * 100) / 100;
+  }, [patientFinancialsByPatient]);
 
   const overdueRecalls = useMemo(
     () => recalls.filter((r) => r.status === 'En retard' || (r.status === 'À faire' && r.dueDate < today)),
@@ -705,19 +703,20 @@ export const DashboardView: React.FC = () => {
   const handleDispatchRecall = async (rec: Recall) => {
     if (busyRecallId === rec.id) return;
     setBusyRecallId(rec.id);
+    const liveName = resolvePatientName(rec.patientId, rec.patientName);
     try {
       await dispatchRecallNotification(rec, rec.channel);
       if (rec.channel === 'SMS') {
         showToast(
           gatewayCapabilities.smsConfigured
-            ? `Rappel SMS envoyé à ${rec.patientName}.`
-            : `Messages (SMS) ouvert pour ${rec.patientName} et journalisé.`,
+            ? `Rappel SMS envoyé à ${liveName}.`
+            : `Messages (SMS) ouvert pour ${liveName} et journalisé.`,
           'success'
         );
       } else if (rec.channel === 'WhatsApp') {
-        showToast(`WhatsApp ouvert pour ${rec.patientName}.`, 'success');
+        showToast(`WhatsApp ouvert pour ${liveName}.`, 'success');
       } else {
-        showToast(`Appel lancé vers ${rec.patientName}.`, 'success');
+        showToast(`Appel lancé vers ${liveName}.`, 'success');
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : `Échec du rappel ${rec.channel}.`, 'error');
@@ -1314,7 +1313,7 @@ export const DashboardView: React.FC = () => {
                           onClick={() => openPatientFile(apt.patientId)}
                           className="text-xs font-semibold text-slate-900 dark:text-slate-100 hover:text-sky-700 dark:hover:text-sky-400 truncate block text-left w-full"
                         >
-                          {apt.patientName}
+                          {resolvePatientName(apt.patientId, apt.patientName)}
                         </button>
                         <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-300 truncate">
                           {apt.actType}
@@ -1657,6 +1656,7 @@ export const DashboardView: React.FC = () => {
                       apt.status === "Arrivé en salle d'attente"
                         ? computeWaitingMinutes(apt.arrivedAt)
                         : 0;
+                    const livePatName = resolvePatientName(apt.patientId, apt.patientName);
                     return (
                       <div
                         key={apt.id}
@@ -1664,7 +1664,7 @@ export const DashboardView: React.FC = () => {
                       >
                         <div className="flex items-center gap-2.5 min-w-0">
                           <span className="h-8 w-8 rounded-full bg-sky-100 dark:bg-sky-900/60 text-[#163B63] dark:text-sky-300 font-bold text-[11px] flex items-center justify-center shrink-0">
-                            {apt.patientName.slice(0, 2).toUpperCase()}
+                            {livePatName.slice(0, 2).toUpperCase()}
                           </span>
                           <div className="min-w-0">
                             <button
@@ -1672,7 +1672,7 @@ export const DashboardView: React.FC = () => {
                               onClick={() => openPatientFile(apt.patientId)}
                               className="text-xs font-semibold text-slate-900 dark:text-slate-100 hover:text-sky-700 dark:hover:text-sky-400 truncate block text-left"
                             >
-                              {apt.patientName}
+                              {livePatName}
                             </button>
                             <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                               {apt.actType} · {apt.chair}
@@ -1685,7 +1685,7 @@ export const DashboardView: React.FC = () => {
                             <button
                               type="button"
                               disabled={busyAptId === apt.id}
-                              onClick={() => void handleConfirmDashboardAppointment(apt.id, apt.patientName)}
+                              onClick={() => void handleConfirmDashboardAppointment(apt.id, livePatName)}
                               title="Confirmer le rendez-vous"
                               className="inline-flex items-center gap-1 rounded-full bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-60"
                             >
@@ -1711,14 +1711,16 @@ export const DashboardView: React.FC = () => {
                     Aucun rendez-vous sur les 7 prochains jours.
                   </p>
                 ) : (
-                  next7Appointments.slice(0, 4).map((apt) => (
+                  next7Appointments.slice(0, 4).map((apt) => {
+                    const livePatName = resolvePatientName(apt.patientId, apt.patientName);
+                    return (
                     <div
                       key={apt.id}
                       className="flex items-center justify-between gap-2.5 rounded-xl border border-slate-200/70 dark:border-slate-700/80 bg-white/95 dark:bg-slate-800/90 px-3.5 py-2.5 shadow-[0_2px_6px_rgba(15,23,42,0.03)]"
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
                         <span className="h-8 w-8 rounded-full bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold text-[11px] flex items-center justify-center shrink-0">
-                          {apt.patientName.slice(0, 2).toUpperCase()}
+                          {livePatName.slice(0, 2).toUpperCase()}
                         </span>
                         <div className="min-w-0">
                           <button
@@ -1726,7 +1728,7 @@ export const DashboardView: React.FC = () => {
                             onClick={() => openPatientFile(apt.patientId)}
                             className="text-xs font-semibold text-slate-900 dark:text-slate-100 hover:text-sky-700 dark:hover:text-sky-400 truncate block text-left"
                           >
-                            {apt.patientName}
+                            {livePatName}
                           </button>
                           <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                             {formatDateFR(apt.date)} · {apt.actType}
@@ -1738,7 +1740,7 @@ export const DashboardView: React.FC = () => {
                           <button
                             type="button"
                             disabled={busyAptId === apt.id}
-                            onClick={() => void handleConfirmDashboardAppointment(apt.id, apt.patientName)}
+                            onClick={() => void handleConfirmDashboardAppointment(apt.id, livePatName)}
                             title="Confirmer le rendez-vous"
                             className="inline-flex items-center gap-1 rounded-full bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-60"
                           >
@@ -1751,7 +1753,8 @@ export const DashboardView: React.FC = () => {
                         </span>
                       </div>
                     </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             )}
@@ -1774,7 +1777,7 @@ export const DashboardView: React.FC = () => {
                           onClick={() => openPatientFile(rec.patientId)}
                           className="text-xs font-semibold text-slate-900 dark:text-slate-100 hover:text-sky-700 dark:hover:text-sky-400 truncate block text-left"
                         >
-                          {rec.patientName}
+                          {resolvePatientName(rec.patientId, rec.patientName)}
                         </button>
                         <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                           {rec.channel} · {rec.reason} · {formatDateFR(rec.dueDate)}
@@ -2160,13 +2163,13 @@ export const DashboardView: React.FC = () => {
               ? 'Renouveler un document administratif'
               : 'Ajouter un document administratif'
           }
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-3 sm:p-4 pt-safe pb-safe"
+          className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 backdrop-blur-xs p-3 sm:p-4 pt-safe pb-safe overflow-y-auto"
         >
-          <div className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-y-auto max-h-[90dvh]">
-            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 dark:border-slate-800">
-              <div className="flex items-center gap-2">
-                <ShieldAlert className="h-4 w-4 text-[#1598C7] dark:text-sky-400" />
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+          <div className="my-auto w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-y-auto max-h-[90dvh]">
+            <div className="flex items-center justify-between px-4 sm:px-5 py-4 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-center gap-2 min-w-0">
+                <ShieldAlert className="h-4 w-4 text-[#1598C7] dark:text-sky-400 shrink-0" />
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
                   {adminDocModalMode === 'edit'
                     ? 'Modifier le document administratif'
                     : adminDocModalMode === 'renew'
@@ -2181,7 +2184,7 @@ export const DashboardView: React.FC = () => {
                   setEditingAdminDoc(null);
                 }}
                 aria-label="Fermer"
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200 shrink-0"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -2305,21 +2308,21 @@ export const DashboardView: React.FC = () => {
                 />
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap-reverse sm:flex-nowrap items-center justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   onClick={() => {
                     setShowAdminDocModal(false);
                     setEditingAdminDoc(null);
                   }}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
                 >
                   Annuler
                 </button>
                 <button
                   type="submit"
                   disabled={savingAdminDoc}
-                  className="rounded-lg bg-[#1598C7] hover:bg-[#1082AC] px-4 py-2 font-semibold text-white disabled:opacity-60 whitespace-nowrap"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-[#1598C7] hover:bg-[#1082AC] px-4 py-2 font-semibold text-white disabled:opacity-60 whitespace-nowrap"
                 >
                   {savingAdminDoc
                     ? 'Enregistrement...'

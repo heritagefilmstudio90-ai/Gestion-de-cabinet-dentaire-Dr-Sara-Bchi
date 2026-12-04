@@ -578,22 +578,23 @@ export const ClinicalImageAnnotator: React.FC<ClinicalImageAnnotatorProps> = ({
               value={pendingTextValue}
               onChange={(e) => setPendingTextValue(e.target.value)}
               placeholder="Note sur le cliché (ex: Carie 16, Fissure mésiale)..."
-              className="flex-1 min-w-[180px] rounded-lg border border-sky-400 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500/30"
+              className="w-full sm:w-auto sm:flex-1 min-w-0 rounded-lg border border-sky-400 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500/30"
             />
             <button
               type="submit"
-              className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-700"
+              className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-700 whitespace-nowrap"
             >
-              <Check className="h-3.5 w-3.5" />
+              <Check className="h-3.5 w-3.5 shrink-0" />
               <span>Placer</span>
             </button>
             <button
               type="button"
+              aria-label="Annuler l'annotation texte"
               onClick={() => {
                 setPendingTextPoint(null);
                 setPendingTextValue('');
               }}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-300"
+              className="min-h-[32px] min-w-[32px] inline-flex items-center justify-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-300"
             >
               <X className="h-3.5 w-3.5" />
             </button>

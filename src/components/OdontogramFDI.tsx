@@ -364,20 +364,29 @@ export const OdontogramFDI: React.FC<OdontogramFDIProps> = ({
             Cliquez sur une dent ou activez la sélection multiple (⌘/Ctrl + clic, Maj + clic pour une plage) pour un traitement groupé
           </p>
         </div>
-        <div className="flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800 p-1">
+        <div className="flex flex-wrap sm:flex-nowrap items-center gap-1 w-full sm:w-auto max-w-full rounded-lg bg-slate-100 dark:bg-slate-800 p-1">
           {(['adulte', 'mixte', 'temporaire'] as DentitionMode[]).map((mode) => (
             <button
               key={mode}
               type="button"
               disabled={!canEdit && mode !== dentitionMode}
               onClick={() => onChangeDentitionMode(mode)}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium capitalize transition-colors whitespace-nowrap ${
+              className={`flex-1 sm:flex-initial rounded-md px-2.5 sm:px-3 py-1.5 text-xs font-medium capitalize transition-colors whitespace-nowrap ${
                 dentitionMode === mode
                   ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-sm'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
-              {mode === 'adulte' ? 'Dentition Adulte (11–48)' : mode === 'mixte' ? 'Mixte' : 'Temporaire (51–85)'}
+              {mode === 'adulte' ? (
+                <>
+                  <span className="sm:hidden">Adulte (11–48)</span>
+                  <span className="hidden sm:inline">Dentition Adulte (11–48)</span>
+                </>
+              ) : mode === 'mixte' ? (
+                'Mixte'
+              ) : (
+                'Temporaire (51–85)'
+              )}
             </button>
           ))}
         </div>

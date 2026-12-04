@@ -15,6 +15,7 @@ import {
 import { useClinic } from '../context/ClinicContext';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { formatStaffDisplayLogin } from '../lib/authIdentifier';
+import { getRuntimeIndependenceInfo } from '../lib/smsGateway';
 import { ThemeToggle } from './ThemeToggle';
 import { PWAInstallButton } from './PWAControls';
 
@@ -44,6 +45,7 @@ export const LoginScreen: React.FC = () => {
 
   const isEmbeddedIframe =
     typeof window !== 'undefined' && window.self !== window.top;
+  const isEmbeddedNativeApp = getRuntimeIndependenceInfo().isEmbeddedNative;
   const currentHref =
     typeof window !== 'undefined' ? window.location.href : '#';
   const displayedError = localError || authError;
@@ -149,7 +151,7 @@ export const LoginScreen: React.FC = () => {
             alt="Cabinet Dentaire Dr. Sara Bchi"
             width={58}
             height={43}
-            className="h-9 sm:h-10 w-auto shrink-0 object-contain dark:invert"
+            className="h-8 sm:h-10 w-auto shrink-0 object-contain dark:invert"
           />
           <div className="min-w-0">
             <span className="block font-display text-sm sm:text-lg font-bold text-slate-900 dark:text-slate-100 tracking-tight leading-tight truncate">
@@ -310,13 +312,13 @@ export const LoginScreen: React.FC = () => {
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="Votre mot de passe"
-                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 pl-10 pr-10 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:bg-white dark:focus:bg-slate-800 focus:border-sky-500 focus:outline-none"
+                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 pl-10 pr-11 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:bg-white dark:focus:bg-slate-800 focus:border-sky-500 focus:outline-none"
                     />
                     <button
                       type="button"
                       onClick={() => setShowPassword((prev) => !prev)}
                       aria-label={showPassword ? 'Masquer le mot de passe' : 'Afficher le mot de passe'}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
                     >
                       {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                     </button>
@@ -379,10 +381,12 @@ export const LoginScreen: React.FC = () => {
                   <span>{loadingGoogle ? 'Connexion Google...' : 'Continuer avec Google'}</span>
                 </button>
                 <p className="text-center text-[11px] text-slate-500 dark:text-slate-400">
-                  Accès direct pour le compte Google Titulaire ou un collaborateur invité par email.
+                  {isEmbeddedNativeApp
+                    ? 'Dans les logiciels installables (Windows / Mac / iOS / Android), utilisez de préférence votre Identifiant et Mot de passe ci-dessus.'
+                    : 'Accès direct pour le compte Google Titulaire ou un collaborateur invité par email.'}
                 </p>
 
-                {(displayedError || isEmbeddedIframe) && (
+                {(displayedError || isEmbeddedIframe) && !isEmbeddedNativeApp && (
                   <div className="flex flex-col gap-2 pt-1">
                     {isEmbeddedIframe && (
                       <a

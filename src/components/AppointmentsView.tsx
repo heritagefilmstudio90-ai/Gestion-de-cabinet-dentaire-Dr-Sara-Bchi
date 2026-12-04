@@ -222,8 +222,11 @@ export const AppointmentsView: React.FC = () => {
       if (filterStatus !== 'all' && apt.status !== filterStatus) return false;
       if (q) {
         const linkedPat = patientById.get(apt.patientId);
+        const livePatName = linkedPat
+          ? linkedPat.fullName || `${linkedPat.firstName} ${linkedPat.lastName}`.trim()
+          : '';
         const haystack = normalizeSearchText(
-          `${apt.patientName} ${apt.patientPhone || ''} ${linkedPat?.fileNumber || ''} ${linkedPat?.phone || ''} ${apt.actType} ${apt.practitionerName}`
+          `${apt.patientName} ${livePatName} ${apt.patientPhone || ''} ${linkedPat?.fileNumber || ''} ${linkedPat?.phone || ''} ${apt.actType} ${apt.practitionerName}`
         );
         if (!haystack.includes(q)) {
           return false;
@@ -317,7 +320,17 @@ export const AppointmentsView: React.FC = () => {
   }, [selectedApt?.id, defaultSelectedAptMessage]);
 
   const getAptPhone = (apt: Appointment): string =>
-    (apt.patientPhone || patientPhoneById.get(apt.patientId) || '').trim();
+    (patientPhoneById.get(apt.patientId) || apt.patientPhone || '').trim();
+
+  const getAptPatientName = (apt: Appointment): string => {
+    const linkedPat = patientById.get(apt.patientId);
+    if (!linkedPat) return apt.patientName;
+    return (
+      linkedPat.fullName ||
+      `${linkedPat.firstName} ${linkedPat.lastName}`.trim() ||
+      apt.patientName
+    );
+  };
 
   const effectiveMetaTemplateName = (
     resolvedSmsSettings.whatsappTemplateName ||
@@ -923,21 +936,24 @@ export const AppointmentsView: React.FC = () => {
             <button
               type="button"
               onClick={() => setSelectedDate(addDaysISO(selectedDate, -1))}
-              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700"
+              aria-label="Jour précédent"
+              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700 shrink-0"
               title="Jour précédent"
             >
               <ChevronLeft className="h-4 w-4" />
             </button>
             <input
               type="date"
+              aria-label="Sélectionner la date du planning"
               value={selectedDate}
               onChange={(e) => setSelectedDate(e.target.value)}
-              className="min-w-0 bg-transparent px-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100 font-mono focus:outline-none"
+              className="min-w-0 flex-1 sm:flex-initial text-center bg-transparent px-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100 font-mono focus:outline-none"
             />
             <button
               type="button"
               onClick={() => setSelectedDate(addDaysISO(selectedDate, 1))}
-              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700"
+              aria-label="Jour suivant"
+              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700 shrink-0"
               title="Jour suivant"
             >
               <ChevronRight className="h-4 w-4" />
@@ -1101,7 +1117,7 @@ export const AppointmentsView: React.FC = () => {
                         >
                           <div className="min-w-0">
                             <p className="font-semibold text-slate-900 dark:text-slate-100 truncate">
-                              {apt.patientName}
+                              {getAptPatientName(apt)}
                             </p>
                             <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                               {apt.actType} · {apt.practitionerName}
@@ -1387,7 +1403,8 @@ export const AppointmentsView: React.FC = () => {
                         {req.status}
                       </span>
                     </td>
-                    <td className="py-3 text-right space-x-1.5 whitespace-nowrap">
+                    <td className="py-3 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center justify-end gap-1.5">
                       {req.status === 'En attente' && permissions.canEditAppointments && (
                         <>
                           <button
@@ -1401,7 +1418,7 @@ export const AppointmentsView: React.FC = () => {
                                 decision: 'Validé',
                               })
                             }
-                            className="rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-60"
+                            className="rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap"
                           >
                             Confirmer / Valider
                           </button>
@@ -1416,7 +1433,7 @@ export const AppointmentsView: React.FC = () => {
                                 decision: 'Refusé',
                               })
                             }
-                            className="rounded-md border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60"
+                            className="rounded-md border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
                           >
                             Refuser
                           </button>
@@ -1434,12 +1451,13 @@ export const AppointmentsView: React.FC = () => {
                             })
                           }
                           title="Supprimer cette pré-réservation"
-                          className="inline-flex items-center gap-1 rounded-md border border-red-200 dark:border-red-800 px-2 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60 disabled:opacity-60"
+                          className="inline-flex items-center gap-1 rounded-md border border-red-200 dark:border-red-800 px-2 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60 disabled:opacity-60 whitespace-nowrap"
                         >
-                          <Trash2 className="h-3 w-3" />
+                          <Trash2 className="h-3 w-3 shrink-0" />
                           <span>Supprimer</span>
                         </button>
                       )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -1455,8 +1473,8 @@ export const AppointmentsView: React.FC = () => {
               <>
                 {/* Mobile Native-Style Day Agenda List (< md) */}
                 <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800">
-                  <div className="flex items-center justify-between gap-2 bg-slate-50 dark:bg-slate-800/60 px-3.5 py-2.5">
-                    <div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 dark:bg-slate-800/60 px-3.5 py-2.5">
+                    <div className="min-w-0">
                       <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                         {formatDateFR(selectedDate)}
                       </p>
@@ -1464,7 +1482,7 @@ export const AppointmentsView: React.FC = () => {
                         {dayAppointments.length} rendez-vous prévu{dayAppointments.length > 1 ? 's' : ''}
                       </p>
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1.5 shrink-0">
                       {permissions.canEditAppointments && (
                         <button
                           type="button"
@@ -1741,7 +1759,7 @@ export const AppointmentsView: React.FC = () => {
                                       } ${STATUS_STYLE[apt.status]}`}
                                     >
                                       <div className="flex items-center justify-between gap-1">
-                                        <span className="text-xs font-semibold truncate">{apt.patientName}</span>
+                                        <span className="text-xs font-semibold truncate">{getAptPatientName(apt)}</span>
                                         <span className="font-mono text-[10px] tabular-nums shrink-0">
                                           {apt.startTime}
                                         </span>
@@ -1769,10 +1787,10 @@ export const AppointmentsView: React.FC = () => {
                                                   : 'Téléphone manquant'
                                               }
                                               onClick={() => openWhatsAppPreviewModal(apt)}
-                                              className="inline-flex items-center gap-1 rounded bg-emerald-600/95 hover:bg-emerald-700 px-2 py-0.5 text-[10px] font-semibold text-white disabled:opacity-40"
+                                              className="inline-flex items-center gap-1 rounded bg-emerald-600/95 hover:bg-emerald-700 px-2 py-0.5 text-[10px] font-semibold text-white disabled:opacity-40 whitespace-nowrap"
                                             >
                                               <MessageCircle className="h-3 w-3 shrink-0" />
-                                              <span>Envoyer message WhatsApp</span>
+                                              <span>WhatsApp</span>
                                             </button>
                                             <button
                                               type="button"
@@ -1781,7 +1799,7 @@ export const AppointmentsView: React.FC = () => {
                                                 phone ? `Rappel SMS à ${apt.patientName}` : 'Téléphone manquant'
                                               }
                                               onClick={() => void handleSendAppointmentReminder(apt, 'SMS')}
-                                              className="inline-flex items-center gap-1 rounded bg-sky-600/90 hover:bg-sky-700 px-1.5 py-0.5 text-[10px] font-semibold text-white disabled:opacity-40"
+                                              className="inline-flex items-center gap-1 rounded bg-sky-600/90 hover:bg-sky-700 px-1.5 py-0.5 text-[10px] font-semibold text-white disabled:opacity-40 whitespace-nowrap"
                                             >
                                               <MessageSquare className="h-3 w-3 shrink-0" />
                                               <span>SMS</span>
@@ -1789,9 +1807,10 @@ export const AppointmentsView: React.FC = () => {
                                             <button
                                               type="button"
                                               disabled={!phone || isBusyAny}
+                                              aria-label={phone ? `Appeler ${apt.patientName}` : 'Appeler le patient'}
                                               title={phone ? `Appeler ${apt.patientName}` : 'Téléphone manquant'}
                                               onClick={() => void handleSendAppointmentReminder(apt, 'Appel')}
-                                              className="inline-flex items-center gap-1 rounded bg-slate-800/90 hover:bg-slate-900 px-1.5 py-0.5 text-[10px] font-semibold text-white disabled:opacity-40"
+                                              className="inline-flex items-center justify-center rounded bg-slate-800/90 hover:bg-slate-900 px-1.5 py-0.5 text-[10px] font-semibold text-white disabled:opacity-40"
                                             >
                                               <PhoneCall className="h-3 w-3 shrink-0" />
                                             </button>
@@ -1879,7 +1898,7 @@ export const AppointmentsView: React.FC = () => {
                                   </span>
                                 )}
                               </div>
-                              <p className="font-semibold truncate">{apt.patientName}</p>
+                              <p className="font-semibold truncate">{getAptPatientName(apt)}</p>
                               <p className="truncate opacity-80">{apt.actType}</p>
                               {permissions.canManageRecalls && (
                                 <div
@@ -1891,26 +1910,27 @@ export const AppointmentsView: React.FC = () => {
                                     disabled={!phone || isBusyAny}
                                     title="Prévisualiser et envoyer un message WhatsApp"
                                     onClick={() => openWhatsAppPreviewModal(apt)}
-                                    className="inline-flex items-center gap-1 rounded bg-emerald-600/95 hover:bg-emerald-700 px-1.5 py-0.5 text-[10px] font-semibold text-white disabled:opacity-40"
+                                    className="inline-flex items-center gap-1 rounded bg-emerald-600/95 hover:bg-emerald-700 px-1.5 py-0.5 text-[10px] font-semibold text-white disabled:opacity-40 whitespace-nowrap"
                                   >
                                     <MessageCircle className="h-2.5 w-2.5 shrink-0" />
-                                    <span>Envoyer message WhatsApp</span>
+                                    <span>WhatsApp</span>
                                   </button>
                                   <button
                                     type="button"
                                     disabled={!phone || isBusyAny}
                                     title="SMS"
                                     onClick={() => void handleSendAppointmentReminder(apt, 'SMS')}
-                                    className="rounded bg-sky-600/90 hover:bg-sky-700 px-1.5 py-0.5 text-[10px] font-semibold text-white disabled:opacity-40"
+                                    className="rounded bg-sky-600/90 hover:bg-sky-700 px-1.5 py-0.5 text-[10px] font-semibold text-white disabled:opacity-40 whitespace-nowrap"
                                   >
                                     SMS
                                   </button>
                                   <button
                                     type="button"
                                     disabled={!phone || isBusyAny}
+                                    aria-label={phone ? `Appeler ${apt.patientName}` : 'Appeler le patient'}
                                     title="Appeler"
                                     onClick={() => void handleSendAppointmentReminder(apt, 'Appel')}
-                                    className="rounded bg-slate-800/90 hover:bg-slate-900 px-1.5 py-0.5 text-[10px] font-semibold text-white disabled:opacity-40"
+                                    className="inline-flex items-center justify-center rounded bg-slate-800/90 hover:bg-slate-900 px-1.5 py-0.5 text-[10px] font-semibold text-white disabled:opacity-40"
                                   >
                                     <PhoneCall className="h-2.5 w-2.5" />
                                   </button>
@@ -2279,9 +2299,9 @@ export const AppointmentsView: React.FC = () => {
                           type="button"
                           disabled={busyAptId === selectedApt.id}
                           onClick={() => openEditAppointmentModal(selectedApt)}
-                          className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-600 py-1.5 px-2.5 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                          className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-600 py-1.5 px-2.5 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap"
                         >
-                          <Pencil className="h-3 w-3" />
+                          <Pencil className="h-3 w-3 shrink-0" />
                           <span>Modifier / Reporter</span>
                         </button>
                         <button
@@ -2294,7 +2314,7 @@ export const AppointmentsView: React.FC = () => {
                               nextStatus: 'Annulé',
                             })
                           }
-                          className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60"
+                          className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
                         >
                           Annuler RDV
                         </button>
@@ -2309,9 +2329,9 @@ export const AppointmentsView: React.FC = () => {
                               })
                             }
                             title="Supprimer le rendez-vous"
-                            className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-800 px-2.5 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60 disabled:opacity-60"
+                            className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-800 px-2.5 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60 disabled:opacity-60 whitespace-nowrap"
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
+                            <Trash2 className="h-3.5 w-3.5 shrink-0" />
                             <span>Supprimer</span>
                           </button>
                         )}
@@ -2339,8 +2359,9 @@ export const AppointmentsView: React.FC = () => {
               </h3>
               <button
                 type="button"
+                aria-label="Fermer"
                 onClick={() => setShowModal(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -2410,11 +2431,12 @@ export const AppointmentsView: React.FC = () => {
                       {modalPatientSearch && (
                         <button
                           type="button"
+                          aria-label="Effacer la recherche patient"
                           onClick={() => {
                             setModalPatientSearch('');
                             modalPatientSearchRef.current?.focus();
                           }}
-                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                          className="min-h-[28px] min-w-[28px] flex items-center justify-center absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
                         >
                           <X className="h-3.5 w-3.5" />
                         </button>
@@ -2652,9 +2674,10 @@ export const AppointmentsView: React.FC = () => {
                 </div>
                 <button
                   type="button"
+                  aria-label="Fermer"
                   disabled={sendingWhatsappModal}
                   onClick={() => setWhatsappPreviewApt(null)}
-                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
                 >
                   <X className="h-4 w-4" />
                 </button>
@@ -2926,7 +2949,7 @@ export const AppointmentsView: React.FC = () => {
       {inlineDossierPatientId && (
         <div
           onClick={() => setInlineDossierPatientId(null)}
-          className="fixed inset-0 z-40 flex flex-col bg-slate-900/60 dark:bg-black/75 backdrop-blur-xs p-0 sm:p-4 pt-safe pb-safe"
+          className="fixed inset-0 z-40 flex flex-col bg-slate-900/60 dark:bg-black/75 backdrop-blur-xs p-0 sm:p-4 pt-safe pb-safe overflow-y-auto"
         >
           <div
             role="dialog"
@@ -2937,7 +2960,7 @@ export const AppointmentsView: React.FC = () => {
           >
             <div className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0">
               <div className="flex flex-wrap items-center gap-2 min-w-0">
-                <span className="inline-flex items-center gap-1.5 rounded-md bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 px-2.5 py-1 text-[11px] font-semibold text-sky-800 dark:text-sky-300">
+                <span className="inline-flex items-center gap-1.5 rounded-md bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 px-2.5 py-1 text-[11px] font-semibold text-sky-800 dark:text-sky-300 whitespace-nowrap">
                   <FileText className="h-3.5 w-3.5 shrink-0" />
                   <span>Dossier patient · Vue Agenda</span>
                 </span>
@@ -2958,9 +2981,9 @@ export const AppointmentsView: React.FC = () => {
                           type="button"
                           disabled={busyAptId === selectedApt.id}
                           onClick={() => void handleStatusChange(selectedApt, 'Confirmé')}
-                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1.5 text-[11px] font-semibold text-white disabled:opacity-60"
+                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1.5 text-[11px] font-semibold text-white disabled:opacity-60 whitespace-nowrap"
                         >
-                          <Check className="h-3 w-3" />
+                          <Check className="h-3 w-3 shrink-0" />
                           <span>Confirmer RDV</span>
                         </button>
                       )}
@@ -2971,9 +2994,9 @@ export const AppointmentsView: React.FC = () => {
                             type="button"
                             disabled={busyAptId === selectedApt.id}
                             onClick={() => void handleStatusChange(selectedApt, "Arrivé en salle d'attente")}
-                            className="inline-flex items-center gap-1 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/60 px-2.5 py-1.5 text-[11px] font-medium text-sky-800 dark:text-sky-200 hover:bg-sky-100 disabled:opacity-60"
+                            className="inline-flex items-center gap-1 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/60 px-2.5 py-1.5 text-[11px] font-medium text-sky-800 dark:text-sky-200 hover:bg-sky-100 disabled:opacity-60 whitespace-nowrap"
                           >
-                            <UserCheck className="h-3 w-3" />
+                            <UserCheck className="h-3 w-3 shrink-0" />
                             <span>Arrivé</span>
                           </button>
                         )}
@@ -2982,9 +3005,9 @@ export const AppointmentsView: React.FC = () => {
                           type="button"
                           disabled={busyAptId === selectedApt.id}
                           onClick={() => void handleStatusChange(selectedApt, 'Au fauteuil')}
-                          className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/60 px-2.5 py-1.5 text-[11px] font-medium text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 disabled:opacity-60"
+                          className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/60 px-2.5 py-1.5 text-[11px] font-medium text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 disabled:opacity-60 whitespace-nowrap"
                         >
-                          <CheckCircle2 className="h-3 w-3" />
+                          <CheckCircle2 className="h-3 w-3 shrink-0" />
                           <span>Au fauteuil</span>
                         </button>
                       )}
@@ -2993,7 +3016,7 @@ export const AppointmentsView: React.FC = () => {
                           type="button"
                           disabled={busyAptId === selectedApt.id}
                           onClick={() => void handleStatusChange(selectedApt, 'Terminé')}
-                          className="rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/60 px-2.5 py-1.5 text-[11px] font-medium text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 disabled:opacity-60"
+                          className="rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/60 px-2.5 py-1.5 text-[11px] font-medium text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 disabled:opacity-60 whitespace-nowrap"
                         >
                           Terminé
                         </button>
@@ -3001,25 +3024,26 @@ export const AppointmentsView: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => openEditAppointmentModal(selectedApt)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
                       >
-                        <Pencil className="h-3 w-3" />
+                        <Pencil className="h-3 w-3 shrink-0" />
                         <span>Modifier RDV</span>
                       </button>
                     </>
                   )}
                 <button
                   type="button"
+                  aria-label="Fermer le dossier"
                   onClick={() => setInlineDossierPatientId(null)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 dark:bg-slate-100 px-3 py-1.5 text-[11px] font-semibold text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-white"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 dark:bg-slate-100 px-3 py-1.5 text-[11px] font-semibold text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-white whitespace-nowrap"
                 >
-                  <X className="h-3.5 w-3.5" />
+                  <X className="h-3.5 w-3.5 shrink-0" />
                   <span>Fermer</span>
                 </button>
               </div>
             </div>
 
-            <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-5">
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-3 sm:p-5">
               <PatientsView
                 key={inlineDossierPatientId}
                 embeddedPatientId={inlineDossierPatientId}

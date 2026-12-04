@@ -548,30 +548,32 @@ export const QuickImagingCaptureModal: React.FC<QuickImagingCaptureModalProps> =
         <div className="p-4 sm:p-5 space-y-3.5 text-xs overflow-y-auto overscroll-contain">
           {/* Switch Mode Caméra Clinique vs Scanner Document */}
           {!initialImageToAnnotate && (
-            <div className="grid grid-cols-2 gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 p-1">
+            <div className="grid grid-cols-2 gap-1.5 sm:gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 p-1">
               <button
                 type="button"
                 onClick={() => handleSwitchMode('imaging')}
-                className={`flex items-center justify-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold transition-colors min-h-[38px] ${
+                className={`flex items-center justify-center gap-1.5 sm:gap-2 rounded-lg px-2 sm:px-3 py-2 text-xs font-semibold transition-colors min-h-[38px] ${
                   captureMode === 'imaging'
                     ? 'bg-white dark:bg-slate-900 text-[#163B63] dark:text-sky-400 shadow-xs'
                     : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
                 <Camera className="h-3.5 w-3.5 shrink-0" />
-                <span>Photo / Imagerie dentaire</span>
+                <span className="sm:hidden whitespace-nowrap">Photo / Radio</span>
+                <span className="hidden sm:inline">Photo / Imagerie dentaire</span>
               </button>
               <button
                 type="button"
                 onClick={() => handleSwitchMode('document')}
-                className={`flex items-center justify-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold transition-colors min-h-[38px] ${
+                className={`flex items-center justify-center gap-1.5 sm:gap-2 rounded-lg px-2 sm:px-3 py-2 text-xs font-semibold transition-colors min-h-[38px] ${
                   captureMode === 'document'
                     ? 'bg-white dark:bg-slate-900 text-[#163B63] dark:text-sky-400 shadow-xs'
                     : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
                 <FileText className="h-3.5 w-3.5 shrink-0" />
-                <span>Scanner Document (Ordonnance / Rapport)</span>
+                <span className="sm:hidden whitespace-nowrap">Scanner Doc</span>
+                <span className="hidden sm:inline">Scanner Document (Ordonnance / Rapport)</span>
               </button>
             </div>
           )}

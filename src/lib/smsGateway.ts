@@ -178,12 +178,132 @@ export interface WhatsAppSendResult {
   error?: string;
 }
 
-function resolveApiUrl(path: string): string {
-  const configuredBase = (
+export const DEFAULT_STANDALONE_HOSTING_URL = 'https://gen-lang-client-0256158545.web.app';
+export const CUSTOM_API_BASE_URL_STORAGE_KEY = 'dentaflow_custom_api_base_url';
+
+export interface RuntimeIndependenceInfo {
+  runtimeKind: 'tauri' | 'capacitor' | 'pwa_standalone' | 'web_hosted' | 'ai_studio_preview';
+  isAiStudioHost: boolean;
+  isStandaloneHost: boolean;
+  isEmbeddedNative: boolean;
+  currentOrigin: string;
+  apiBaseUrl: string;
+  firebaseHostingUrl: string;
+}
+
+export function sanitizeApiBaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.origin;
+    }
+  } catch {
+    // Ignore invalid URL
+  }
+  return '';
+}
+
+export function getConfiguredApiBaseUrl(): string {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const saved = window.localStorage.getItem(CUSTOM_API_BASE_URL_STORAGE_KEY) || '';
+      const cleanSaved = sanitizeApiBaseUrl(saved);
+      if (cleanSaved) return cleanSaved;
+    }
+  } catch {
+    // Ignore storage access failure
+  }
+  const envBase = sanitizeApiBaseUrl(
     (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL || ''
-  )
-    .trim()
-    .replace(/\/+$/, '');
+  );
+  return envBase;
+}
+
+export function setConfiguredApiBaseUrl(rawUrl: string): string {
+  const cleaned = sanitizeApiBaseUrl(rawUrl);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      if (cleaned) {
+        window.localStorage.setItem(CUSTOM_API_BASE_URL_STORAGE_KEY, cleaned);
+      } else {
+        window.localStorage.removeItem(CUSTOM_API_BASE_URL_STORAGE_KEY);
+      }
+    }
+  } catch {
+    // Ignore storage error
+  }
+  return cleaned;
+}
+
+export function detectNativeTauri(): boolean {
+  if (typeof window === 'undefined') return false;
+  const origin = window.location.origin || '';
+  const href = window.location.href || '';
+  return (
+    origin.startsWith('tauri://') ||
+    href.startsWith('tauri://') ||
+    origin.includes('tauri.localhost') ||
+    '__TAURI_INTERNALS__' in window
+  );
+}
+
+export function getRuntimeIndependenceInfo(): RuntimeIndependenceInfo {
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+  const href = typeof window !== 'undefined' ? window.location.href : '';
+  const apiBaseUrl = getConfiguredApiBaseUrl();
+
+  const isTauri = detectNativeTauri();
+  const isCapacitorNative =
+    typeof window !== 'undefined' &&
+    Boolean(
+      (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.()
+    );
+  const isAiStudioHost =
+    currentOrigin.includes('://ais-dev-') || currentOrigin.includes('://ais-pre-');
+  const isStandalonePwa =
+    typeof window !== 'undefined' &&
+    (window.matchMedia?.('(display-mode: standalone)')?.matches ||
+      (window.navigator as unknown as { standalone?: boolean }).standalone === true);
+
+  let runtimeKind: RuntimeIndependenceInfo['runtimeKind'] = 'web_hosted';
+  if (isTauri) {
+    runtimeKind = 'tauri';
+  } else if (isCapacitorNative || href.startsWith('capacitor://')) {
+    runtimeKind = 'capacitor';
+  } else if (isAiStudioHost) {
+    runtimeKind = 'ai_studio_preview';
+  } else if (isStandalonePwa) {
+    runtimeKind = 'pwa_standalone';
+  }
+
+  return {
+    runtimeKind,
+    isAiStudioHost,
+    isStandaloneHost: isTauri || isCapacitorNative || !isAiStudioHost,
+    isEmbeddedNative: isTauri || isCapacitorNative,
+    currentOrigin,
+    apiBaseUrl,
+    firebaseHostingUrl: DEFAULT_STANDALONE_HOSTING_URL,
+  };
+}
+
+function canReachExpressBackend(): boolean {
+  const info = getRuntimeIndependenceInfo();
+  if (info.isEmbeddedNative && !info.apiBaseUrl) {
+    return false;
+  }
+  return true;
+}
+
+function isJsonResponse(res: Response): boolean {
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  return ct.includes('application/json') || ct.includes('+json');
+}
+
+function resolveApiUrl(path: string): string {
+  const configuredBase = getConfiguredApiBaseUrl();
   if (configuredBase) {
     return `${configuredBase}${path}`;
   }
@@ -205,9 +325,10 @@ async function fetchWithTimeout(
 }
 
 export async function fetchSystemHealth(): Promise<SystemHealthReport | null> {
+  if (!canReachExpressBackend()) return null;
   try {
     const res = await fetchWithTimeout(resolveApiUrl('/api/health'), { cache: 'no-store' }, 8000);
-    if (!res.ok) return null;
+    if (!res.ok || !isJsonResponse(res)) return null;
     return (await res.json()) as SystemHealthReport;
   } catch {
     return null;
@@ -220,6 +341,14 @@ export async function fetchSystemHealthWithLatency(): Promise<{
   httpStatus: number | null;
   error?: string;
 }> {
+  if (!canReachExpressBackend()) {
+    return {
+      health: null,
+      latencyMs: 0,
+      httpStatus: null,
+      error: 'Application autonome embarquée (aucune URL API externe configurée)',
+    };
+  }
   const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
   try {
     const res = await fetchWithTimeout(resolveApiUrl('/api/health'), { cache: 'no-store' }, 8000);
@@ -227,12 +356,14 @@ export async function fetchSystemHealthWithLatency(): Promise<{
       1,
       Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt)
     );
-    if (!res.ok) {
+    if (!res.ok || !isJsonResponse(res)) {
       return {
         health: null,
         latencyMs,
         httpStatus: res.status,
-        error: `HTTP ${res.status}`,
+        error: isJsonResponse(res)
+          ? `HTTP ${res.status}`
+          : 'Hébergement statique autonome (liens directs SMS/WhatsApp actifs)',
       };
     }
     const health = (await res.json()) as SystemHealthReport;
@@ -252,13 +383,14 @@ export async function fetchSystemHealthWithLatency(): Promise<{
 }
 
 export async function fetchDeploymentStatus(): Promise<DeploymentStatusReport | null> {
+  if (!canReachExpressBackend()) return null;
   try {
     const res = await fetchWithTimeout(
       resolveApiUrl('/api/deployment-status'),
       { cache: 'no-store' },
       8000
     );
-    if (!res.ok) return null;
+    if (!res.ok || !isJsonResponse(res)) return null;
     return (await res.json()) as DeploymentStatusReport;
   } catch {
     return null;
@@ -268,6 +400,7 @@ export async function fetchDeploymentStatus(): Promise<DeploymentStatusReport | 
 export async function fetchWebhookDiagnostics(
   channel?: 'whatsapp' | 'sms' | 'twilio'
 ): Promise<WebhookDiagnosticsResponse | null> {
+  if (!canReachExpressBackend()) return null;
   try {
     const idToken = await auth.currentUser?.getIdToken();
     if (!idToken) return null;
@@ -282,7 +415,7 @@ export async function fetchWebhookDiagnostics(
       },
       8000
     );
-    if (!res.ok) return null;
+    if (!res.ok || !isJsonResponse(res)) return null;
     return (await res.json()) as WebhookDiagnosticsResponse;
   } catch {
     return null;
@@ -290,6 +423,7 @@ export async function fetchWebhookDiagnostics(
 }
 
 export async function clearWebhookDiagnostics(): Promise<boolean> {
+  if (!canReachExpressBackend()) return false;
   try {
     const idToken = await auth.currentUser?.getIdToken();
     if (!idToken) return false;
@@ -303,7 +437,7 @@ export async function clearWebhookDiagnostics(): Promise<boolean> {
       },
       8000
     );
-    return res.ok;
+    return res.ok && isJsonResponse(res);
   } catch {
     return false;
   }
@@ -315,6 +449,23 @@ export async function testWebhookEndpoint(payload: {
   mode: 'get_challenge' | 'post_sample';
   verifyTokenOverride?: string;
 }): Promise<WebhookTestResult | null> {
+  if (!canReachExpressBackend()) {
+    return {
+      ok: false,
+      testedUrl: payload.targetUrl,
+      isInternalDirect: false,
+      method: payload.mode === 'get_challenge' ? 'GET' : 'POST',
+      status: 0,
+      latencyMs: 0,
+      redirectedToAuth: false,
+      redirectLocation: null,
+      corsAllowOrigin: null,
+      contentType: null,
+      challengeMatched: false,
+      responsePreview: '',
+      error: 'Configurez une URL Serveur API Backend autonome ci-dessus pour tester les webhooks.',
+    };
+  }
   try {
     const idToken = await auth.currentUser?.getIdToken();
     if (!idToken) return null;
@@ -330,8 +481,10 @@ export async function testWebhookEndpoint(payload: {
       },
       12000
     );
-    if (!res.ok) {
-      const errData = (await res.json().catch(() => ({}))) as { error?: string };
+    if (!res.ok || !isJsonResponse(res)) {
+      const errData = isJsonResponse(res)
+        ? ((await res.json().catch(() => ({}))) as { error?: string })
+        : {};
       return {
         ok: false,
         testedUrl: payload.targetUrl,
@@ -369,6 +522,7 @@ export async function testWebhookEndpoint(payload: {
 }
 
 export async function verifyMessagingGateways(): Promise<GatewayVerificationReport | null> {
+  if (!canReachExpressBackend()) return null;
   try {
     const idToken = await auth.currentUser?.getIdToken();
     if (!idToken) return null;
@@ -383,7 +537,7 @@ export async function verifyMessagingGateways(): Promise<GatewayVerificationRepo
       },
       12000
     );
-    if (!res.ok) return null;
+    if (!res.ok || !isJsonResponse(res)) return null;
     return (await res.json()) as GatewayVerificationReport;
   } catch {
     return null;
@@ -391,9 +545,16 @@ export async function verifyMessagingGateways(): Promise<GatewayVerificationRepo
 }
 
 export async function fetchSmsGatewayStatus(): Promise<SmsGatewayStatus> {
+  if (!canReachExpressBackend()) {
+    return {
+      configured: false,
+      provider: 'simulation',
+      senderLabel: 'Mode client autonome (lien SMS natif appareil actif)',
+    };
+  }
   try {
     const res = await fetchWithTimeout(resolveApiUrl('/api/sms/status'), { cache: 'no-store' }, 8000);
-    if (!res.ok) {
+    if (!res.ok || !isJsonResponse(res)) {
       throw new Error('Statut indisponible');
     }
     return (await res.json()) as SmsGatewayStatus;
@@ -401,15 +562,22 @@ export async function fetchSmsGatewayStatus(): Promise<SmsGatewayStatus> {
     return {
       configured: false,
       provider: 'simulation',
-      senderLabel: 'Serveur SMS hors ligne ou non configuré (Mode Test)',
+      senderLabel: 'Serveur SMS hors ligne ou non configuré (Mode Test / SMS natif)',
     };
   }
 }
 
 export async function fetchWhatsAppGatewayStatus(): Promise<WhatsAppGatewayStatus> {
+  if (!canReachExpressBackend()) {
+    return {
+      configured: false,
+      provider: 'fallback_link',
+      senderLabel: 'Mode client autonome (lien direct WhatsApp wa.me actif)',
+    };
+  }
   try {
     const res = await fetchWithTimeout(resolveApiUrl('/api/whatsapp/status'), { cache: 'no-store' }, 8000);
-    if (!res.ok) {
+    if (!res.ok || !isJsonResponse(res)) {
       throw new Error('Statut WhatsApp indisponible');
     }
     return (await res.json()) as WhatsAppGatewayStatus;
@@ -431,6 +599,12 @@ export async function saveWhatsAppServerConfig(payload: {
   templateLang?: string;
   templateNoParams?: boolean;
 }): Promise<{ ok: boolean; status?: WhatsAppGatewayStatus; error?: string }> {
+  if (!canReachExpressBackend()) {
+    return {
+      ok: false,
+      error: 'Configurez une URL Serveur API Backend autonome pour utiliser Meta Cloud API depuis cette application native.',
+    };
+  }
   try {
     const idToken = await auth.currentUser?.getIdToken();
     if (!idToken) {
@@ -451,15 +625,17 @@ export async function saveWhatsAppServerConfig(payload: {
       },
       10000
     );
-    const data = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      status?: WhatsAppGatewayStatus;
-      error?: string;
-    };
-    if (!res.ok) {
+    const data = isJsonResponse(res)
+      ? ((await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          status?: WhatsAppGatewayStatus;
+          error?: string;
+        })
+      : {};
+    if (!res.ok || !isJsonResponse(res)) {
       return {
         ok: false,
-        error: data.error || `Erreur serveur (${res.status}).`,
+        error: data.error || `Serveur API Express non actif sur cet hébergement (HTTP ${res.status}).`,
       };
     }
     return {
@@ -479,6 +655,9 @@ export async function clearWhatsAppServerConfig(): Promise<{
   status?: WhatsAppGatewayStatus;
   error?: string;
 }> {
+  if (!canReachExpressBackend()) {
+    return { ok: false, error: 'Aucun serveur API Backend configuré.' };
+  }
   try {
     const idToken = await auth.currentUser?.getIdToken();
     if (!idToken) {
@@ -497,12 +676,14 @@ export async function clearWhatsAppServerConfig(): Promise<{
       },
       10000
     );
-    const data = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      status?: WhatsAppGatewayStatus;
-      error?: string;
-    };
-    if (!res.ok) {
+    const data = isJsonResponse(res)
+      ? ((await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          status?: WhatsAppGatewayStatus;
+          error?: string;
+        })
+      : {};
+    if (!res.ok || !isJsonResponse(res)) {
       return { ok: false, error: data.error || `Erreur serveur (${res.status}).` };
     }
     return { ok: Boolean(data.ok ?? true), status: data.status };
@@ -521,6 +702,14 @@ export async function sendSmsViaGateway(payload: {
   appointmentId?: string;
   clinicName?: string;
 }): Promise<SmsSendResult> {
+  if (!canReachExpressBackend()) {
+    return {
+      ok: true,
+      delivered: false,
+      mode: 'simulation',
+      detail: 'Application autonome : enregistrement conservé et ouverture du client SMS natif.',
+    };
+  }
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     return {
       ok: true,
@@ -554,13 +743,15 @@ export async function sendSmsViaGateway(payload: {
       15000
     );
 
-    const data = (await res.json().catch(() => ({}))) as Partial<SmsSendResult>;
-    if (!res.ok) {
+    const data = isJsonResponse(res)
+      ? ((await res.json().catch(() => ({}))) as Partial<SmsSendResult>)
+      : {};
+    if (!res.ok || !isJsonResponse(res)) {
       return {
         ok: false,
         delivered: false,
         mode: (data.mode as SmsSendResult['mode']) || 'simulation',
-        error: data.error || `Erreur serveur SMS (${res.status}).`,
+        error: data.error || `Passerelle API SMS indisponible (HTTP ${res.status}) — utilisez le SMS natif.`,
       };
     }
 
@@ -596,6 +787,14 @@ export async function sendWhatsAppViaGateway(payload: {
   templateLang?: string;
   templateNoParams?: boolean;
 }): Promise<WhatsAppSendResult> {
+  if (!canReachExpressBackend()) {
+    return {
+      ok: true,
+      delivered: false,
+      mode: 'fallback_link',
+      detail: 'Application autonome : ouverture directe via lien WhatsApp (wa.me).',
+    };
+  }
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     return {
       ok: true,
@@ -629,14 +828,16 @@ export async function sendWhatsAppViaGateway(payload: {
       15000
     );
 
-    const data = (await res.json().catch(() => ({}))) as Partial<WhatsAppSendResult>;
-    if (!res.ok) {
+    const data = isJsonResponse(res)
+      ? ((await res.json().catch(() => ({}))) as Partial<WhatsAppSendResult>)
+      : {};
+    if (!res.ok || !isJsonResponse(res)) {
       return {
         ok: false,
         delivered: false,
-        mode: (data.mode as WhatsAppSendResult['mode']) || 'whatsapp_cloud_api',
+        mode: (data.mode as WhatsAppSendResult['mode']) || 'fallback_link',
         waUrl: data.waUrl ?? null,
-        error: data.error || `Erreur serveur WhatsApp Business (${res.status}).`,
+        error: data.error || `Passerelle API WhatsApp indisponible (HTTP ${res.status}) — lien direct wa.me utilisé.`,
       };
     }
 
@@ -687,6 +888,7 @@ export interface WhatsAppMessageStatusesResponse {
 export async function fetchWhatsAppMessageStatuses(
   ids: string[]
 ): Promise<WhatsAppMessageStatusesResponse | null> {
+  if (!canReachExpressBackend()) return null;
   if (typeof navigator !== 'undefined' && !navigator.onLine) return null;
   try {
     const idToken = await auth.currentUser?.getIdToken();
@@ -706,7 +908,7 @@ export async function fetchWhatsAppMessageStatuses(
       },
       8000
     );
-    if (!res.ok) return null;
+    if (!res.ok || !isJsonResponse(res)) return null;
     const data = (await res.json()) as Partial<WhatsAppMessageStatusesResponse>;
     if (!data?.ok || !data.webhookStatus) return null;
     return {

@@ -57,33 +57,45 @@ function runPreflight() {
 
   const status = {
     node: process.version,
+    platformArch: `${process.platform}/${process.arch}`,
     npm: hasCommand('npm'),
     rustCargo: hasCommand('cargo'),
     androidAdb: hasCommand('adb'),
     xcodebuild: process.platform === 'darwin' ? hasCommand('xcodebuild') : false,
     distReady: fs.existsSync(path.join(rootDir, 'dist/index.html')),
+    firebaseHostingReady: fs.existsSync(path.join(rootDir, 'firebase.json')),
   };
 
   console.log('\n[native-packaging] État de l’environnement natif :');
-  console.log(`  - Node.js       : ${status.node}`);
-  console.log(`  - npm           : ${status.npm ? 'OK' : 'Manquant'}`);
-  console.log(`  - Bundle /dist  : ${status.distReady ? 'Compilé' : 'À compiler (npm run build)'}`);
-  console.log(`  - Rust / Cargo  : ${status.rustCargo ? 'OK (prêt pour Tauri)' : 'Non installé (https://rustup.rs)'}`);
-  console.log(`  - Android ADB   : ${status.androidAdb ? 'OK' : 'Non détecté (Android Studio requis pour APK/AAB)'}`);
+  console.log(`  - Node.js          : ${status.node} (${status.platformArch})`);
+  console.log(`  - npm              : ${status.npm ? 'OK' : 'Manquant'}`);
+  console.log(`  - Bundle /dist     : ${status.distReady ? 'Compilé' : 'À compiler (npm run build)'}`);
+  console.log(`  - Hosting autonome : ${status.firebaseHostingReady ? 'firebase.json prêt (hors AI Studio)' : 'Non configuré'}`);
+  console.log(`  - Rust / Cargo     : ${status.rustCargo ? 'OK (prêt pour Tauri)' : 'Non installé (https://rustup.rs)'}`);
+  console.log(`  - Android ADB      : ${status.androidAdb ? 'OK' : 'Non détecté (Android Studio requis pour APK/AAB)'}`);
   if (process.platform === 'darwin') {
-    console.log(`  - Xcode CLI     : ${status.xcodebuild ? 'OK (prêt pour iOS/macOS)' : 'Non détecté'}`);
+    console.log(`  - Xcode CLI        : ${status.xcodebuild ? 'OK (prêt pour iOS/macOS M1-M4)' : 'Non détecté'}`);
   }
 }
 
-function buildDesktop() {
+function buildDesktop(targetTriple = '') {
   validateConfigs();
   if (!hasCommand('cargo')) {
     throw new Error('Rust/Cargo est requis pour compiler le conteneur Tauri (https://rustup.rs).');
   }
+  if (targetTriple.includes('apple-darwin') && process.platform !== 'darwin') {
+    throw new Error(`La cible ${targetTriple} doit être compilée directement sur macOS.`);
+  }
   runStep('Préparation des icônes PWA', 'node native-packaging/scripts/prepare-icons.mjs');
   runStep('Compilation de la PWA (/dist)', 'npm run build');
   runStep('Génération des icônes Tauri (.ico / .icns / PNG)', `npx --yes @tauri-apps/cli@^2 icon "${path.join(rootDir, 'public/pwa-512x512.png')}"`, tauriDir);
-  runStep('Compilation du conteneur bureau Tauri v2', 'npx --yes @tauri-apps/cli@^2 build', tauriDir);
+  if (targetTriple === 'aarch64-apple-darwin' && hasCommand('rustup')) {
+    runStep('Ajout cible Rust Apple Silicon (M1/M2/M3/M4)', 'rustup target add aarch64-apple-darwin', tauriDir);
+  } else if (targetTriple === 'universal-apple-darwin' && hasCommand('rustup')) {
+    runStep('Ajout cibles Rust Mac Universel (Apple Silicon + Intel)', 'rustup target add aarch64-apple-darwin x86_64-apple-darwin', tauriDir);
+  }
+  const targetArg = targetTriple ? ` --target ${targetTriple}` : '';
+  runStep('Compilation du conteneur bureau Tauri v2', `npx --yes @tauri-apps/cli@^2 build${targetArg}`, tauriDir);
 }
 
 function buildMobile() {
@@ -117,13 +129,18 @@ try {
     runPreflight();
   } else if (arg === '--desktop') {
     buildDesktop();
+  } else if (arg === '--desktop:mac-m') {
+    buildDesktop('aarch64-apple-darwin');
+  } else if (arg === '--desktop:mac-universal') {
+    buildDesktop('universal-apple-darwin');
   } else if (arg === '--mobile') {
     buildMobile();
   } else {
-    console.log('Usage: node native-packaging/scripts/package-native.mjs [--check | --desktop | --mobile]');
+    console.log('Usage: node native-packaging/scripts/package-native.mjs [--check | --desktop | --desktop:mac-m | --desktop:mac-universal | --mobile]');
     process.exit(1);
   }
 } catch (err) {
   console.error(`\n[Erreur native-packaging] ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
 }
+

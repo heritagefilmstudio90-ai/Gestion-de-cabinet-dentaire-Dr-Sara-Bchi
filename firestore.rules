@@ -184,8 +184,9 @@ service cloud.firestore {
 
     function isValidClinicalNote(data) {
       return data.keys().hasAll(['patientId', 'date', 'practitionerId', 'practitionerName', 'actName', 'amount', 'billed', 'createdBy', 'createdAt'])
-        && data.keys().hasOnly(['patientId', 'date', 'realizationDate', 'practitionerId', 'practitionerName', 'tooth', 'faces', 'actCode', 'actName', 'materials', 'report', 'amount', 'status', 'paidAmount', 'invoiceId', 'billed', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['patientId', 'parentActId', 'date', 'realizationDate', 'practitionerId', 'practitionerName', 'tooth', 'faces', 'actCode', 'actName', 'materials', 'report', 'amount', 'status', 'paidAmount', 'invoiceId', 'billed', 'createdBy', 'createdAt', 'updatedAt'])
         && isValidId(data.patientId)
+        && (!('parentActId' in data) || data.parentActId == '' || isValidId(data.parentActId))
         && isValidNonEmptyString(data.date, 30)
         && (!('realizationDate' in data) || isValidOptionalString(data.realizationDate, 30))
         && isValidOptionalString(data.practitionerId, 128)
@@ -646,6 +647,7 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/patients/$(patientId))
           && isValidClinicalNote(incoming())
           && incoming().patientId == patientId
+          && (!('parentActId' in incoming()) || incoming().parentActId != noteId)
           && incoming().createdBy == request.auth.uid
           && incoming().createdAt == request.time
           && (
@@ -656,12 +658,13 @@ service cloud.firestore {
         allow update: if isValidId(patientId) && isValidId(noteId)
           && isValidClinicalNote(incoming())
           && incoming().patientId == existing().patientId
+          && (!('parentActId' in incoming()) || incoming().parentActId != noteId)
           && incoming().createdBy == existing().createdBy
           && incoming().createdAt == existing().createdAt
           && (
             (
               isTitulaire()
-              && incoming().diff(existing()).affectedKeys().hasOnly(['date', 'realizationDate', 'practitionerId', 'practitionerName', 'tooth', 'faces', 'actCode', 'actName', 'materials', 'report', 'amount', 'status', 'paidAmount', 'invoiceId', 'billed', 'updatedAt'])
+              && incoming().diff(existing()).affectedKeys().hasOnly(['parentActId', 'date', 'realizationDate', 'practitionerId', 'practitionerName', 'tooth', 'faces', 'actCode', 'actName', 'materials', 'report', 'amount', 'status', 'paidAmount', 'invoiceId', 'billed', 'updatedAt'])
             )
             || (
               isCollaborateur()
@@ -669,7 +672,7 @@ service cloud.firestore {
                 existing().createdBy == request.auth.uid
                 || get(/databases/$(database)/documents/patients/$(patientId)).data.assignedPractitionerId == request.auth.uid
               )
-              && incoming().diff(existing()).affectedKeys().hasOnly(['date', 'realizationDate', 'tooth', 'faces', 'actCode', 'actName', 'materials', 'report', 'amount', 'status', 'updatedAt'])
+              && incoming().diff(existing()).affectedKeys().hasOnly(['parentActId', 'date', 'realizationDate', 'tooth', 'faces', 'actCode', 'actName', 'materials', 'report', 'amount', 'status', 'updatedAt'])
             )
             || (
               isSecretaire()
@@ -827,12 +830,15 @@ service cloud.firestore {
         && incoming().createdBy == request.auth.uid
         && incoming().createdAt == request.time
         && (isTitulaire() || isSecretaire());
-      allow update: if isValidId(paymentId) && isTitulaire()
+      allow update: if isValidId(paymentId)
+        && (isTitulaire() || isSecretaire())
         && isValidPayment(incoming())
         && incoming().receiptNumber == existing().receiptNumber
+        && incoming().invoiceId == existing().invoiceId
+        && incoming().patientId == existing().patientId
         && incoming().createdBy == existing().createdBy
         && incoming().createdAt == existing().createdAt
-        && incoming().diff(existing()).affectedKeys().hasOnly(['date', 'method', 'chequeNumber', 'bankName', 'chequeDepositDate', 'notes', 'patientName']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['amount', 'payerType', 'isAdvance', 'date', 'method', 'chequeNumber', 'bankName', 'chequeDepositDate', 'notes', 'remainingBalance', 'patientName']);
       allow delete: if isValidId(paymentId) && isTitulaire();
     }
 

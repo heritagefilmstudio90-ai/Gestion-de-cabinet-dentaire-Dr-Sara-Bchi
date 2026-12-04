@@ -20,10 +20,11 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { doc, getDoc, serverTimestamp, updateDoc } from 'firebase/firestore';
+import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { useClinic } from '../context/ClinicContext';
 import { addDaysISO, exportToCsv, formatDateFR, formatMAD, generateSafeId, todayISO } from '../lib/formatters';
+import { computePaymentReconciliation, validatePaymentEditAmount } from '../lib/paymentReconciliation';
 import {
   formatSentDateTimeFR,
   formatSmsReminderMessage,
@@ -48,6 +49,8 @@ export const InvoicesView: React.FC = () => {
     treatmentPlans,
     invoices,
     permissions,
+    refreshPatientClinicalNotes,
+    touchPatientUpdatedAt,
     saveRecord,
     removeRecord,
     incrementCounter,
@@ -106,15 +109,32 @@ export const InvoicesView: React.FC = () => {
     notes: '',
   });
 
+  const invoicePatientById = useMemo(
+    () => new Map(patients.map((p) => [p.id, p])),
+    [patients]
+  );
+
+  const resolveInvoicePatientName = (patientId: string, fallbackName: string) => {
+    const pat = invoicePatientById.get(patientId);
+    if (!pat) return fallbackName;
+    return pat.fullName || `${pat.firstName || ''} ${pat.lastName || ''}`.trim() || fallbackName;
+  };
+
   const filteredInvoices = useMemo(() => {
     const q = search.trim().toLowerCase();
     return invoices.filter((inv) => {
       if (statusFilter !== 'all' && inv.status !== statusFilter) return false;
       if (q) {
+        const livePat = invoicePatientById.get(inv.patientId);
+        const liveName = livePat
+          ? livePat.fullName || `${livePat.firstName || ''} ${livePat.lastName || ''}`.trim()
+          : '';
         const haystack = [
           inv.invoiceNumber,
+          liveName,
           inv.patientName,
-          inv.patientFileNumber,
+          livePat?.phone,
+          livePat?.fileNumber || inv.patientFileNumber,
           inv.practitionerName,
           inv.rawActsText,
           ...(inv.items || []).map((it) => it.actName),
@@ -126,7 +146,7 @@ export const InvoicesView: React.FC = () => {
       }
       return true;
     });
-  }, [invoices, statusFilter, search]);
+  }, [invoices, statusFilter, search, invoicePatientById]);
 
   useEffect(() => {
     setPage(1);
@@ -167,7 +187,7 @@ export const InvoicesView: React.FC = () => {
         {
           invoiceNumber: `FAC-${new Date().getFullYear()}-${String(num).padStart(3, '0')}`,
           patientId: pat.id,
-          patientName: `${pat.firstName} ${pat.lastName}`.trim().slice(0, 150),
+          patientName: (pat.fullName || `${pat.firstName || ''} ${pat.lastName || ''}`).trim().slice(0, 150),
           practitionerId: pat.assignedPractitionerId || user.uid,
           practitionerName: (assignedPrac?.displayName || staffProfile?.displayName || 'Praticien').slice(0, 120),
           planId: '',
@@ -195,6 +215,7 @@ export const InvoicesView: React.FC = () => {
         },
         true
       );
+      void touchPatientUpdatedAt(pat.id);
       setShowNewInvModal(false);
       showToast('Facture officielle émise avec numérotation séquentielle.', 'success');
     } catch (err) {
@@ -233,7 +254,7 @@ export const InvoicesView: React.FC = () => {
           receiptNumber: `REC-${new Date().getFullYear()}-${String(recNum).padStart(3, '0')}`,
           invoiceId: payTarget.id,
           patientId: payTarget.patientId,
-          patientName: payTarget.patientName.slice(0, 150),
+          patientName: resolveInvoicePatientName(payTarget.patientId, payTarget.patientName).slice(0, 150),
           practitionerId: payTarget.practitionerId,
           date: todayISO(),
           amount: amt,
@@ -300,6 +321,7 @@ export const InvoicesView: React.FC = () => {
         }
       }
 
+      void touchPatientUpdatedAt(payTarget.patientId);
       setPayTarget(null);
       showToast('Encaissement et reçu enregistrés.', 'success');
     } catch (err) {
@@ -363,6 +385,23 @@ export const InvoicesView: React.FC = () => {
           },
           false
         );
+
+        if (editingInvoice.actId && editingInvoice.patientId) {
+          try {
+            const noteRef = doc(db, 'patients', editingInvoice.patientId, 'clinicalNotes', editingInvoice.actId);
+            const noteSnap = await getDoc(noteRef);
+            if (noteSnap.exists()) {
+              await updateDoc(noteRef, {
+                amount: totalAmount,
+                updatedAt: serverTimestamp(),
+              });
+            }
+            await refreshPatientClinicalNotes(editingInvoice.patientId);
+            void touchPatientUpdatedAt(editingInvoice.patientId);
+          } catch {
+            // Ignore if actId is not a promoted clinicalNotes document
+          }
+        }
       } else {
         await saveRecord(
           'invoices',
@@ -373,6 +412,9 @@ export const InvoicesView: React.FC = () => {
           },
           false
         );
+      }
+      if (editingInvoice.patientId) {
+        void touchPatientUpdatedAt(editingInvoice.patientId);
       }
       setEditingInvoice(null);
       showToast(`Facture ${editingInvoice.invoiceNumber} mise à jour.`, 'success');
@@ -389,9 +431,15 @@ export const InvoicesView: React.FC = () => {
     try {
       if (pendingInvConfirm.kind === 'cancel') {
         await saveRecord('invoices', pendingInvConfirm.inv.id, { status: 'Annulée' }, false);
+        if (pendingInvConfirm.inv.patientId) {
+          void touchPatientUpdatedAt(pendingInvConfirm.inv.patientId);
+        }
         showToast(`Facture ${pendingInvConfirm.inv.invoiceNumber} annulée.`, 'info');
       } else if (pendingInvConfirm.kind === 'delete') {
         await removeRecord('invoices', pendingInvConfirm.inv.id);
+        if (pendingInvConfirm.inv.patientId) {
+          void touchPatientUpdatedAt(pendingInvConfirm.inv.patientId);
+        }
         setDetailInvoice(null);
         showToast(`Facture ${pendingInvConfirm.inv.invoiceNumber} supprimée.`, 'info');
       }
@@ -404,13 +452,13 @@ export const InvoicesView: React.FC = () => {
   };
 
   const handlePrintInvoice = (inv: Invoice) => {
-    const pat = patients.find((p) => p.id === inv.patientId);
+    const pat = invoicePatientById.get(inv.patientId);
     setPrintableDoc({
       kind: 'invoice',
       title: 'Facture / Note d\'Honoraires',
       reference: inv.invoiceNumber,
       date: inv.issueDate,
-      patientName: inv.patientName,
+      patientName: resolveInvoicePatientName(inv.patientId, inv.patientName),
       patientCin: pat?.cin,
       patientPhone: pat?.phone,
       patientInsurance: inv.insuranceType || pat?.insuranceType,
@@ -490,8 +538,8 @@ export const InvoicesView: React.FC = () => {
                     i.invoiceNumber,
                     i.issueDate,
                     i.totalAmount,
-                    i.patientName,
-                    i.patientFileNumber || '',
+                    resolveInvoicePatientName(i.patientId, i.patientName),
+                    invoicePatientById.get(i.patientId)?.fileNumber || i.patientFileNumber || '',
                     i.practitionerName || '',
                     i.rawActsText || (i.items || []).map((it) => it.actName).join(' | '),
                     i.csvCreatedAt || '',
@@ -590,7 +638,7 @@ export const InvoicesView: React.FC = () => {
                           className="text-left text-sky-700 dark:text-sky-400 hover:underline"
                           title="Ouvrir le dossier patient 360°"
                         >
-                          {inv.patientName}
+                          {resolveInvoicePatientName(inv.patientId, inv.patientName)}
                         </button>
                       </td>
                       <td className="px-3 py-3 text-slate-700 dark:text-slate-300 whitespace-nowrap">
@@ -634,14 +682,15 @@ export const InvoicesView: React.FC = () => {
                           {inv.status}
                         </span>
                       </td>
-                      <td className="px-3 py-3 text-right space-x-1 whitespace-nowrap">
+                      <td className="px-3 py-3 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center justify-end gap-1">
                         <button
                           type="button"
                           onClick={() => setDetailInvoice(inv)}
                           className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
                           title="Voir tous les champs de la facture"
                         >
-                          <Eye className="h-3 w-3" />
+                          <Eye className="h-3 w-3 shrink-0" />
                           <span>Détails</span>
                         </button>
                         {permissions.canCreateInvoicesAndPayments &&
@@ -652,7 +701,7 @@ export const InvoicesView: React.FC = () => {
                               className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
                               title="Modifier cette facture"
                             >
-                              <Pencil className="h-3 w-3" />
+                              <Pencil className="h-3 w-3 shrink-0" />
                               <span>Modifier</span>
                             </button>
                           )}
@@ -674,7 +723,7 @@ export const InvoicesView: React.FC = () => {
                             }}
                             className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-emerald-700"
                           >
-                            <CreditCard className="h-3 w-3" />
+                            <CreditCard className="h-3 w-3 shrink-0" />
                             <span>Encaisser</span>
                           </button>
                         )}
@@ -683,15 +732,16 @@ export const InvoicesView: React.FC = () => {
                           onClick={() => handlePrintInvoice(inv)}
                           className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
                         >
-                          <Printer className="h-3 w-3" />
+                          <Printer className="h-3 w-3 shrink-0" />
                           <span>Imprimer</span>
                         </button>
                         {actualRole === 'titulaire' && inv.status !== 'Annulée' && (
                           <button
                             type="button"
                             onClick={() => setPendingInvConfirm({ kind: 'cancel', inv })}
+                            aria-label="Annuler cette facture"
                             title="Annuler cette facture"
-                            className="inline-flex items-center gap-1 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/60 px-2 py-1 text-[11px] font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-100"
+                            className="inline-flex items-center justify-center rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/60 px-2 py-1 text-[11px] font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-100"
                           >
                             <Ban className="h-3 w-3" />
                           </button>
@@ -700,12 +750,14 @@ export const InvoicesView: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => setPendingInvConfirm({ kind: 'delete', inv })}
+                            aria-label="Supprimer définitivement cette facture"
                             title="Supprimer définitivement cette facture"
-                            className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-800 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60"
+                            className="inline-flex items-center justify-center rounded-lg border border-red-200 dark:border-red-800 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60"
                           >
                             <Trash2 className="h-3 w-3" />
                           </button>
                         )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -767,13 +819,14 @@ export const InvoicesView: React.FC = () => {
                   Détails complets · Facture {detailInvoice.invoiceNumber}
                 </h3>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  {detailInvoice.patientName} {detailInvoice.patientFileNumber ? `(N° Patient : ${detailInvoice.patientFileNumber})` : ''}
+                  {resolveInvoicePatientName(detailInvoice.patientId, detailInvoice.patientName)} {detailInvoice.patientFileNumber ? `(N° Patient : ${detailInvoice.patientFileNumber})` : ''}
                 </p>
               </div>
               <button
                 type="button"
+                aria-label="Fermer"
                 onClick={() => setDetailInvoice(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -793,7 +846,7 @@ export const InvoicesView: React.FC = () => {
               </div>
               <div>
                 <span className="text-slate-500 dark:text-slate-400 block">Patient</span>
-                <strong className="text-slate-900 dark:text-slate-100">{detailInvoice.patientName}</strong>
+                <strong className="text-slate-900 dark:text-slate-100">{resolveInvoicePatientName(detailInvoice.patientId, detailInvoice.patientName)}</strong>
               </div>
               <div>
                 <span className="text-slate-500 dark:text-slate-400 block">Num Patient</span>
@@ -844,7 +897,12 @@ export const InvoicesView: React.FC = () => {
           <div className="my-auto w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">Émettre une Facture</h3>
-              <button type="button" onClick={() => setShowNewInvModal(false)} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
+              <button
+                type="button"
+                aria-label="Fermer"
+                onClick={() => setShowNewInvModal(false)}
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+              >
                 <X className="h-4 w-4 text-slate-400" />
               </button>
             </div>
@@ -856,11 +914,15 @@ export const InvoicesView: React.FC = () => {
                   onChange={(e) => setInvForm({ ...invForm, patientId: e.target.value })}
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
                 >
-                  {patients.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.firstName} {p.lastName} ({p.insuranceType} {p.coverageRate}%)
-                    </option>
-                  ))}
+                  {patients.map((p) => {
+                    const pName =
+                      p.fullName || `${p.firstName || ''} ${p.lastName || ''}`.trim();
+                    return (
+                      <option key={p.id} value={p.id}>
+                        {pName} ({p.insuranceType} {p.coverageRate}%)
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
               <div>
@@ -936,7 +998,12 @@ export const InvoicesView: React.FC = () => {
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
                 Encaisser {payTarget.invoiceNumber} — {payTarget.patientName}
               </h3>
-              <button type="button" onClick={() => setPayTarget(null)} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
+              <button
+                type="button"
+                aria-label="Fermer"
+                onClick={() => setPayTarget(null)}
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+              >
                 <X className="h-4 w-4 text-slate-400" />
               </button>
             </div>
@@ -1029,19 +1096,19 @@ export const InvoicesView: React.FC = () => {
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 px-3 py-2"
               />
 
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap-reverse sm:flex-nowrap justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   disabled={savingPayment}
                   onClick={() => setPayTarget(null)}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   Annuler
                 </button>
                 <button
                   type="submit"
                   disabled={savingPayment}
-                  className="rounded-lg bg-emerald-600 px-4 py-2 font-medium text-white hover:bg-emerald-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-emerald-600 px-4 py-2 font-medium text-white hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   {savingPayment ? 'Validation...' : "Confirmer l'encaissement"}
                 </button>
@@ -1061,8 +1128,9 @@ export const InvoicesView: React.FC = () => {
               </h3>
               <button
                 type="button"
+                aria-label="Fermer"
                 onClick={() => setEditingInvoice(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
                 <X className="h-4 w-4 text-slate-400" />
               </button>
@@ -1091,7 +1159,7 @@ export const InvoicesView: React.FC = () => {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {actualRole === 'titulaire' && (
                   <div>
                     <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Statut facture</label>
@@ -1205,13 +1273,15 @@ export const InvoicesView: React.FC = () => {
                         />
                         <button
                           type="button"
+                          aria-label="Supprimer la ligne"
+                          title="Supprimer la ligne"
                           onClick={() =>
                             setEditInvForm({
                               ...editInvForm,
                               items: editInvForm.items.filter((_, i) => i !== idx),
                             })
                           }
-                          className="col-span-1 flex justify-center text-slate-400 hover:text-red-600"
+                          className="col-span-1 min-h-[30px] flex items-center justify-center text-slate-400 hover:text-red-600"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -1221,19 +1291,19 @@ export const InvoicesView: React.FC = () => {
                 </div>
               )}
 
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap-reverse sm:flex-nowrap justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   disabled={savingEditInvoice}
                   onClick={() => setEditingInvoice(null)}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
                 >
                   Annuler
                 </button>
                 <button
                   type="submit"
                   disabled={savingEditInvoice}
-                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   {savingEditInvoice ? 'Enregistrement...' : 'Enregistrer les modifications'}
                 </button>
@@ -1273,14 +1343,23 @@ export const InvoicesView: React.FC = () => {
 
 export const PaymentsView: React.FC = () => {
   const {
+    user,
+    staffProfile,
     activeRole,
     actualRole,
+    permissions,
     payments,
     patients,
     invoices,
     treatmentPlans,
+    clinicalActs,
     staffList,
     clinicSettings,
+    ensureCsvPatientSynced,
+    ensureCsvInvoiceSynced,
+    upsertCsvClinicalActOverride,
+    refreshPatientClinicalNotes,
+    touchPatientUpdatedAt,
     saveRecord,
     removeRecord,
     setPrintableDoc,
@@ -1293,8 +1372,11 @@ export const PaymentsView: React.FC = () => {
   const [detailPayment, setDetailPayment] = useState<Payment | null>(null);
   const [editingPayment, setEditingPayment] = useState<Payment | null>(null);
   const [editPayForm, setEditPayForm] = useState({
+    amount: 0,
     date: todayISO(),
     method: 'Espèces' as PaymentMethod,
+    payerType: 'Patient' as 'Patient' | 'Mutuelle',
+    isAdvance: false,
     chequeNumber: '',
     bankName: '',
     chequeDepositDate: '',
@@ -1349,10 +1431,14 @@ export const PaymentsView: React.FC = () => {
   );
 
   const openEditPaymentModal = (pay: Payment) => {
+    if (!permissions.canCreateInvoicesAndPayments) return;
     setEditingPayment(pay);
     setEditPayForm({
+      amount: Number(pay.amount || 0),
       date: pay.date || todayISO(),
       method: pay.method || 'Espèces',
+      payerType: pay.payerType === 'Mutuelle' ? 'Mutuelle' : 'Patient',
+      isAdvance: Boolean(pay.isAdvance),
       chequeNumber: pay.chequeNumber || '',
       bankName: pay.bankName || '',
       chequeDepositDate: pay.chequeDepositDate || '',
@@ -1362,24 +1448,172 @@ export const PaymentsView: React.FC = () => {
 
   const handleSaveEditPayment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingPayment || actualRole !== 'titulaire' || savingEditPayment) return;
+    if (!editingPayment || !permissions.canCreateInvoicesAndPayments || savingEditPayment) return;
+    const amt = Number(editPayForm.amount);
+    const validationError = validatePaymentEditAmount(amt, Number(editingPayment.amount || 0));
+    if (validationError) {
+      showToast(validationError, 'error');
+      return;
+    }
+
     setSavingEditPayment(true);
     try {
-      await saveRecord(
-        'payments',
-        editingPayment.id,
-        {
-          date: editPayForm.date,
-          method: editPayForm.method,
-          chequeNumber: editPayForm.method === 'Chèque' ? editPayForm.chequeNumber.trim().slice(0, 60) : '',
-          bankName: editPayForm.method === 'Chèque' ? editPayForm.bankName.trim().slice(0, 80) : '',
-          chequeDepositDate: editPayForm.method === 'Chèque' ? editPayForm.chequeDepositDate : '',
-          notes: editPayForm.notes.trim().slice(0, 250),
+      if (editingPayment.patientId) {
+        await ensureCsvPatientSynced(editingPayment.patientId);
+      }
+
+      const linkedInv =
+        invoices.find((inv) => inv.id === editingPayment.invoiceId) ||
+        (editingPayment.invoiceId?.startsWith('csv_inv_ref_')
+          ? invoices.find(
+              (inv) => inv.patientId === editingPayment.patientId && inv.status !== 'Annulée'
+            )
+          : undefined) ||
+        null;
+
+      const linkedPlan = linkedInv?.planId
+        ? treatmentPlans.find((pl) => pl.id === linkedInv.planId) || null
+        : null;
+
+      let existingNoteSnapData: {
+        amount?: number;
+        paidAmount?: number;
+        status?: string;
+      } | null = null;
+      let noteRef: ReturnType<typeof doc> | null = null;
+      if (editingPayment.patientId && editingPayment.actIdRef) {
+        try {
+          noteRef = doc(db, 'patients', editingPayment.patientId, 'clinicalNotes', editingPayment.actIdRef);
+          const noteSnap = await getDoc(noteRef);
+          if (noteSnap.exists()) {
+            existingNoteSnapData = noteSnap.data() as {
+              amount?: number;
+              paidAmount?: number;
+              status?: string;
+            };
+          }
+        } catch {
+          noteRef = null;
+        }
+      }
+
+      const csvAct = editingPayment.actIdRef
+        ? clinicalActs.find(
+            (a) => a.id === editingPayment.actIdRef && a.patientId === editingPayment.patientId
+          ) || null
+        : null;
+
+      const linkedAct = existingNoteSnapData
+        ? {
+            id: editingPayment.actIdRef || '',
+            price: Math.max(0, Number(existingNoteSnapData.amount || editingPayment.actFees || 0)),
+            receivedAmount: Math.max(0, Number(existingNoteSnapData.paidAmount || 0)),
+            status: existingNoteSnapData.status,
+            source: 'note' as const,
+          }
+        : csvAct
+        ? {
+            id: csvAct.id,
+            price: Math.max(0, Number(csvAct.price || 0)),
+            receivedAmount: Math.max(0, Number(csvAct.receivedAmount || 0)),
+            status: csvAct.status,
+            source: 'csv' as const,
+          }
+        : null;
+
+      const reconciliation = computePaymentReconciliation({
+        oldPayment: editingPayment,
+        input: {
+          ...editPayForm,
+          amount: amt,
         },
-        false
-      );
+        linkedInvoice: linkedInv,
+        linkedAct,
+        linkedPlanStatus: linkedPlan?.status || null,
+        fallbackDate: todayISO(),
+      });
+
+      await saveRecord('payments', editingPayment.id, reconciliation.paymentPatch, false);
+
+      if (linkedInv && reconciliation.invoicePatch) {
+        if (linkedInv.id.startsWith('csv_inv_') && !linkedInv.id.startsWith('csv_inv_auto_')) {
+          await ensureCsvInvoiceSynced(linkedInv.id);
+        }
+        await saveRecord('invoices', linkedInv.id, reconciliation.invoicePatch, false);
+      }
+
+      if (linkedPlan && reconciliation.nextPlanStatus) {
+        await saveRecord('treatmentPlans', linkedPlan.id, { status: reconciliation.nextPlanStatus }, false);
+      }
+
+      if (
+        editingPayment.patientId &&
+        editingPayment.actIdRef &&
+        noteRef &&
+        reconciliation.nextActReceived !== null &&
+        reconciliation.nextActRemaining !== null
+      ) {
+        const nextActStatus = reconciliation.nextActStatus || 'En cours';
+        if (existingNoteSnapData) {
+          await updateDoc(noteRef, {
+            paidAmount: reconciliation.nextActReceived,
+            status: nextActStatus,
+            billed: Boolean(linkedInv || reconciliation.nextActReceived > 0),
+            ...(linkedInv ? { invoiceId: linkedInv.id } : {}),
+            updatedAt: serverTimestamp(),
+          });
+        } else if (csvAct && user) {
+          const pat = patients.find((p) => p.id === editingPayment.patientId);
+          const pracId =
+            staffList.some((s) => s.uid === csvAct.practitionerId)
+              ? csvAct.practitionerId
+              : pat?.assignedPractitionerId || user.uid;
+          const pracName = (
+            csvAct.practitionerName ||
+            staffList.find((s) => s.uid === pracId)?.displayName ||
+            staffProfile?.displayName ||
+            'Praticien'
+          ).slice(0, 120);
+          await setDoc(noteRef, {
+            patientId: editingPayment.patientId,
+            date: (csvAct.date || todayISO()).slice(0, 30),
+            realizationDate: (csvAct.realizationDate || todayISO()).slice(0, 30),
+            practitionerId: pracId,
+            practitionerName: pracName,
+            tooth: (csvAct.teeth || '').slice(0, 20),
+            faces: '',
+            actCode: (editingPayment.actCode || '').slice(0, 30),
+            actName: csvAct.actName.slice(0, 150) || 'Acte clinique',
+            materials: '',
+            report: '',
+            amount: Math.max(0, csvAct.price),
+            status: nextActStatus,
+            paidAmount: reconciliation.nextActReceived,
+            invoiceId: linkedInv?.id || '',
+            billed: Boolean(linkedInv || reconciliation.nextActReceived > 0),
+            createdBy: user.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        if (csvAct) {
+          upsertCsvClinicalActOverride({
+            ...csvAct,
+            receivedAmount: reconciliation.nextActReceived,
+            remainingAmount: reconciliation.nextActRemaining,
+            status: nextActStatus,
+          });
+        }
+      }
+
+      if (editingPayment.patientId) {
+        void refreshPatientClinicalNotes(editingPayment.patientId);
+        void touchPatientUpdatedAt(editingPayment.patientId);
+      }
+
       setEditingPayment(null);
-      showToast(`Encaissement ${editingPayment.receiptNumber} mis à jour.`, 'success');
+      showToast(`Encaissement ${editingPayment.receiptNumber} mis à jour et soldes recalculés.`, 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erreur lors de la modification du paiement.', 'error');
     } finally {
@@ -1393,10 +1627,17 @@ export const PaymentsView: React.FC = () => {
     try {
       await removeRecord('payments', pay.id);
 
-      // Resynchroniser la facture liée le cas échéant
+      // Resynchroniser la facture liée le cas échéant (avec fallback csv_inv_ref_ et matérialisation CSV)
       if (pay.invoiceId) {
-        const linkedInv = invoices.find((inv) => inv.id === pay.invoiceId);
+        const linkedInv =
+          invoices.find((inv) => inv.id === pay.invoiceId) ||
+          (pay.invoiceId.startsWith('csv_inv_ref_')
+            ? invoices.find((inv) => inv.patientId === pay.patientId && inv.status !== 'Annulée')
+            : undefined);
         if (linkedInv) {
+          if (linkedInv.id.startsWith('csv_inv_') && !linkedInv.id.startsWith('csv_inv_auto_')) {
+            await ensureCsvInvoiceSynced(linkedInv.id);
+          }
           const amt = Number(pay.amount || 0);
           const nextPaid =
             pay.payerType === 'Mutuelle'
@@ -1436,22 +1677,47 @@ export const PaymentsView: React.FC = () => {
 
       // Resynchroniser l'acte clinique lié s'il existe dans patients/{patientId}/clinicalNotes/{actIdRef}
       if (pay.patientId && pay.actIdRef) {
+        let nextNotePaid = Math.max(0, Number(pay.previousPayment || 0));
+        let nextActStatus = 'En cours';
         try {
           const noteRef = doc(db, 'patients', pay.patientId, 'clinicalNotes', pay.actIdRef);
           const noteSnap = await getDoc(noteRef);
           if (noteSnap.exists()) {
             const noteData = noteSnap.data() as { paidAmount?: number; status?: string };
             const currentPaid = Number(noteData.paidAmount || 0);
-            const nextNotePaid = Math.max(0, currentPaid - Number(pay.amount || 0));
+            nextNotePaid = Math.max(0, currentPaid - Number(pay.amount || 0));
+            nextActStatus =
+              nextNotePaid <= 0 && noteData.status === 'Fini' ? 'En cours' : noteData.status || 'En cours';
             await updateDoc(noteRef, {
               paidAmount: nextNotePaid,
-              status: nextNotePaid <= 0 && noteData.status === 'Fini' ? 'En cours' : noteData.status || 'En cours',
+              status: nextActStatus,
               updatedAt: serverTimestamp(),
             });
           }
         } catch {
           // Ignore si actIdRef ne correspond pas à un document Firestore
         }
+
+        const csvAct = clinicalActs.find(
+          (a) => a.id === pay.actIdRef && a.patientId === pay.patientId
+        );
+        if (csvAct) {
+          const computedPaid = Math.max(0, Number(csvAct.receivedAmount || 0) - Number(pay.amount || 0));
+          upsertCsvClinicalActOverride({
+            ...csvAct,
+            receivedAmount: computedPaid,
+            remainingAmount: Math.max(0, Number(csvAct.price || 0) - computedPaid),
+            status:
+              computedPaid <= 0 && csvAct.status === 'Fini'
+                ? 'En cours'
+                : csvAct.status || 'En cours',
+          });
+        }
+      }
+
+      if (pay.patientId) {
+        void refreshPatientClinicalNotes(pay.patientId);
+        void touchPatientUpdatedAt(pay.patientId);
       }
 
       setConfirmDeletePayment(null);
@@ -1510,7 +1776,7 @@ export const PaymentsView: React.FC = () => {
           <select
             value={methodFilter}
             onChange={(e) => setMethodFilter(e.target.value)}
-            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-xs"
+            className="w-full sm:w-auto min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-xs"
           >
             <option value="all">Tous modes ({payments.length})</option>
             <option value="Espèces">Espèces</option>
@@ -1521,7 +1787,7 @@ export const PaymentsView: React.FC = () => {
           </select>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center justify-between sm:justify-end gap-3 w-full sm:w-auto">
           <p className="text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
             {filtered.length} encaissement(s) · Total : {formatMAD(totalFilteredAmount)}
           </p>
@@ -1580,7 +1846,7 @@ export const PaymentsView: React.FC = () => {
                 ])
               )
             }
-            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+            className="w-full sm:w-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
           >
             Export CSV (22 col.)
           </button>
@@ -1631,7 +1897,12 @@ export const PaymentsView: React.FC = () => {
                         className="text-left text-sky-700 dark:text-sky-400 hover:underline"
                         title="Ouvrir le dossier patient 360°"
                       >
-                        {p.patientName}
+                        {(() => {
+                          const livePat = patients.find((pt) => pt.id === p.patientId);
+                          return livePat
+                            ? livePat.fullName || `${livePat.firstName} ${livePat.lastName}`.trim() || p.patientName
+                            : p.patientName;
+                        })()}
                       </button>
                     </td>
                     <td className="px-3 py-2.5 font-mono text-sky-700 dark:text-sky-400 whitespace-nowrap">
@@ -1676,24 +1947,25 @@ export const PaymentsView: React.FC = () => {
                     <td className="px-3 py-2.5 font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
                       {p.actIdRef || p.receiptNumber}
                     </td>
-                    <td className="px-3 py-2.5 text-right space-x-1 whitespace-nowrap">
+                    <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center justify-end gap-1">
                       <button
                         type="button"
                         onClick={() => setDetailPayment(p)}
                         className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
                         title="Afficher les 22 colonnes de l'encaissement"
                       >
-                        <Eye className="h-3 w-3" />
+                        <Eye className="h-3 w-3 shrink-0" />
                         <span>Détails</span>
                       </button>
-                      {actualRole === 'titulaire' && (
+                      {permissions.canCreateInvoicesAndPayments && (
                         <button
                           type="button"
                           onClick={() => openEditPaymentModal(p)}
                           className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
                           title="Modifier cet encaissement"
                         >
-                          <Pencil className="h-3 w-3" />
+                          <Pencil className="h-3 w-3 shrink-0" />
                           <span>Modifier</span>
                         </button>
                       )}
@@ -1702,19 +1974,21 @@ export const PaymentsView: React.FC = () => {
                         onClick={() => printReceipt(p)}
                         className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
                       >
-                        <Printer className="h-3 w-3" />
+                        <Printer className="h-3 w-3 shrink-0" />
                         <span>Reçu</span>
                       </button>
                       {actualRole === 'titulaire' && (
                         <button
                           type="button"
                           onClick={() => setConfirmDeletePayment(p)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-800 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60"
+                          aria-label="Supprimer cet encaissement"
+                          className="inline-flex items-center justify-center rounded-lg border border-red-200 dark:border-red-800 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60"
                           title="Supprimer cet encaissement"
                         >
                           <Trash2 className="h-3 w-3" />
                         </button>
                       )}
+                      </div>
                     </td>
                   </tr>
                 ))
@@ -1780,8 +2054,9 @@ export const PaymentsView: React.FC = () => {
               </div>
               <button
                 type="button"
+                aria-label="Fermer"
                 onClick={() => setDetailPayment(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -1827,9 +2102,9 @@ export const PaymentsView: React.FC = () => {
                   setDetailPayment(null);
                   printReceipt(target);
                 }}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 font-medium text-white hover:bg-sky-700"
+                className="w-full sm:w-auto min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 font-medium text-white hover:bg-sky-700 whitespace-nowrap"
               >
-                <Printer className="h-3.5 w-3.5" />
+                <Printer className="h-3.5 w-3.5 shrink-0" />
                 <span>Imprimer le reçu</span>
               </button>
             </div>
@@ -1837,28 +2112,61 @@ export const PaymentsView: React.FC = () => {
         </div>
       )}
 
-      {/* Edit Payment Modal (Titulaire) */}
+      {/* Edit Payment Modal */}
       {editingPayment && (
-        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
-          <div className="my-auto w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto">
+        <div
+          className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/50 dark:bg-slate-950/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto"
+          onClick={() => !savingEditPayment && setEditingPayment(null)}
+        >
+          <div
+            className="my-auto w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
-              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Modifier Encaissement {editingPayment.receiptNumber}
-              </h3>
-              <button type="button" onClick={() => setEditingPayment(null)} className="rounded-lg p-1 text-slate-400">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Modifier Encaissement {editingPayment.receiptNumber}
+                </h3>
+                {editingPayment.actName && (
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {editingPayment.actName}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                aria-label="Fermer"
+                disabled={savingEditPayment}
+                onClick={() => setEditingPayment(null)}
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+              >
                 <X className="h-4 w-4" />
               </button>
             </div>
             <form onSubmit={handleSaveEditPayment} className="mt-4 space-y-3 text-xs">
-              <div className="rounded-lg bg-slate-50 dark:bg-slate-800/60 px-3 py-2 flex justify-between">
-                <span className="text-slate-500">Patient : <strong>{editingPayment.patientName}</strong></span>
+              <div className="rounded-lg bg-slate-50 dark:bg-slate-800/60 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400">
+                  Patient : <strong className="text-slate-900 dark:text-slate-100">{editingPayment.patientName}</strong>
+                </span>
                 <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">
-                  {formatMAD(editingPayment.amount)}
+                  Initial : {formatMAD(editingPayment.amount)}
                 </span>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="min-w-0">
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Date</label>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Montant (MAD) *</label>
+                  <input
+                    type="number"
+                    min={editingPayment.amount < 0 ? undefined : 0.01}
+                    step="any"
+                    required
+                    value={editPayForm.amount}
+                    onChange={(e) => setEditPayForm({ ...editPayForm, amount: Number(e.target.value) })}
+                    className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div className="min-w-0">
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Date *</label>
                   <input
                     type="date"
                     required
@@ -1904,27 +2212,51 @@ export const PaymentsView: React.FC = () => {
                   />
                 </div>
               )}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                <select
+                  value={editPayForm.payerType}
+                  onChange={(e) =>
+                    setEditPayForm({
+                      ...editPayForm,
+                      payerType: e.target.value as 'Patient' | 'Mutuelle',
+                    })
+                  }
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2"
+                >
+                  <option value="Patient">Règlement Patient</option>
+                  <option value="Mutuelle">Remboursement Mutuelle</option>
+                </select>
+                <label className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={editPayForm.isAdvance}
+                    onChange={(e) => setEditPayForm({ ...editPayForm, isAdvance: e.target.checked })}
+                  />
+                  <span>Acompte / Avance</span>
+                </label>
+              </div>
               <div>
                 <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Notes</label>
                 <input
+                  maxLength={250}
                   value={editPayForm.notes}
                   onChange={(e) => setEditPayForm({ ...editPayForm, notes: e.target.value })}
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2"
                 />
               </div>
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap-reverse sm:flex-nowrap justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   disabled={savingEditPayment}
                   onClick={() => setEditingPayment(null)}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 font-medium text-slate-700 dark:text-slate-200"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
                 >
                   Annuler
                 </button>
                 <button
                   type="submit"
                   disabled={savingEditPayment}
-                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   {savingEditPayment ? 'Enregistrement...' : 'Enregistrer'}
                 </button>
@@ -1959,11 +2291,22 @@ export const PaymentsView: React.FC = () => {
 };
 
 export const InsuranceARView: React.FC = () => {
-  const { activeRole, invoices, treatmentPlans, saveRecord, openPatientFile, showToast, permissions } = useClinic();
+  const { activeRole, patients, invoices, treatmentPlans, saveRecord, openPatientFile, showToast, permissions } = useClinic();
   const [page, setPage] = useState(1);
   const [busyClaimId, setBusyClaimId] = useState<string | null>(null);
   const [confirmRefundInv, setConfirmRefundInv] = useState<Invoice | null>(null);
   const PAGE_SIZE = 50;
+
+  const insurancePatientById = useMemo(
+    () => new Map(patients.map((p) => [p.id, p])),
+    [patients]
+  );
+
+  const resolveClaimPatientName = (patientId: string, fallbackName: string) => {
+    const pat = insurancePatientById.get(patientId);
+    if (!pat) return fallbackName;
+    return pat.fullName || `${pat.firstName || ''} ${pat.lastName || ''}`.trim() || fallbackName;
+  };
 
   const claims = useMemo(
     () => invoices.filter((i) => (i.insuranceShare || 0) > 0 && i.status !== 'Annulée'),
@@ -2085,7 +2428,7 @@ export const InsuranceARView: React.FC = () => {
                         className="text-left text-sky-700 dark:text-sky-400 hover:underline"
                         title="Ouvrir le dossier patient 360°"
                       >
-                        {c.patientName}
+                        {resolveClaimPatientName(c.patientId, c.patientName)}
                       </button>
                     </td>
                     <td className="px-4 py-3 text-slate-700 dark:text-slate-300">{c.insuranceType || 'Mutuelle'}</td>
@@ -2168,7 +2511,7 @@ export const InsuranceARView: React.FC = () => {
         }
         description={
           confirmRefundInv
-            ? `Confirmez-vous la réception de ${formatMAD(confirmRefundInv.insuranceShare)} (${confirmRefundInv.insuranceType || 'Mutuelle'}) pour ${confirmRefundInv.patientName} ?`
+            ? `Confirmez-vous la réception de ${formatMAD(confirmRefundInv.insuranceShare)} (${confirmRefundInv.insuranceType || 'Mutuelle'}) pour ${resolveClaimPatientName(confirmRefundInv.patientId, confirmRefundInv.patientName)} ?`
             : ''
         }
         confirmLabel="Confirmer le remboursement"
@@ -2235,6 +2578,12 @@ export const RecallsView: React.FC = () => {
 
   const smsConfig = useMemo(() => resolveSmsReminderSettings(clinicSettings), [clinicSettings]);
   const patientById = useMemo(() => new Map(patients.map((p) => [p.id, p])), [patients]);
+
+  const resolveRecallPatientName = (patientId: string, fallbackName: string) => {
+    const pat = patientById.get(patientId);
+    if (!pat) return fallbackName;
+    return pat.fullName || `${pat.firstName || ''} ${pat.lastName || ''}`.trim() || fallbackName;
+  };
 
   const upcomingAppointments = useMemo(() => {
     const now = new Date();
@@ -2305,6 +2654,7 @@ export const RecallsView: React.FC = () => {
     const apt = appointments.find((a) => a.id === aptId);
     const actionKey = `${aptId}:${channel}`;
     if (!apt || !canManageRecalls || sendingAptAction === actionKey) return;
+    const liveName = resolveRecallPatientName(apt.patientId, apt.patientName);
     setSendingAptAction(actionKey);
     try {
       const ok = await sendAppointmentReminder(apt, channel, { isAuto: false });
@@ -2312,14 +2662,14 @@ export const RecallsView: React.FC = () => {
         if (channel === 'SMS') {
           showToast(
             gatewayCapabilities.smsConfigured
-              ? `Rappel SMS envoyé à ${apt.patientName}.`
-              : `Messages (SMS) ouvert pour ${apt.patientName} et journalisé.`,
+              ? `Rappel SMS envoyé à ${liveName}.`
+              : `Messages (SMS) ouvert pour ${liveName} et journalisé.`,
             'success'
           );
         } else if (channel === 'WhatsApp') {
-          showToast(`WhatsApp ouvert pour ${apt.patientName}.`, 'success');
+          showToast(`WhatsApp ouvert pour ${liveName}.`, 'success');
         } else {
-          showToast(`Appel lancé vers ${apt.patientName}.`, 'success');
+          showToast(`Appel lancé vers ${liveName}.`, 'success');
         }
       } else {
         showToast('Numéro de téléphone patient manquant ou rôle non autorisé.', 'error');
@@ -2410,11 +2760,19 @@ export const RecallsView: React.FC = () => {
         await saveRecord('appointments', pendingRecallConfirm.aptId, { status: 'Confirmé' }, false);
         showToast(`RDV confirmé pour ${pendingRecallConfirm.patientName}.`, 'success');
       } else if (pendingRecallConfirm.kind === 'confirm-rdv-pris') {
+        const liveName = resolveRecallPatientName(
+          pendingRecallConfirm.recall.patientId,
+          pendingRecallConfirm.recall.patientName
+        );
         await saveRecord('recalls', pendingRecallConfirm.recall.id, { status: 'RDV pris' }, false);
-        showToast(`Relance marquée « RDV pris » pour ${pendingRecallConfirm.recall.patientName}.`, 'success');
+        showToast(`Relance marquée « RDV pris » pour ${liveName}.`, 'success');
       } else if (pendingRecallConfirm.kind === 'delete-recall') {
+        const liveName = resolveRecallPatientName(
+          pendingRecallConfirm.recall.patientId,
+          pendingRecallConfirm.recall.patientName
+        );
         await removeRecord('recalls', pendingRecallConfirm.recall.id);
-        showToast(`Rappel supprimé pour ${pendingRecallConfirm.recall.patientName}.`, 'info');
+        showToast(`Rappel supprimé pour ${liveName}.`, 'info');
       }
       setPendingRecallConfirm(null);
     } catch (err) {
@@ -2430,20 +2788,21 @@ export const RecallsView: React.FC = () => {
   ) => {
     if (!canManageRecalls || busyRecallId === recall.id) return;
     const effectiveChannel = channelOverride || recall.channel || 'SMS';
+    const liveName = resolveRecallPatientName(recall.patientId, recall.patientName);
     setBusyRecallId(recall.id);
     try {
       await dispatchRecallNotification(recall, effectiveChannel);
       if (effectiveChannel === 'SMS') {
         showToast(
           gatewayCapabilities.smsConfigured
-            ? `Rappel SMS envoyé à ${recall.patientName}.`
-            : `Messages (SMS) ouvert pour ${recall.patientName} et journalisé.`,
+            ? `Rappel SMS envoyé à ${liveName}.`
+            : `Messages (SMS) ouvert pour ${liveName} et journalisé.`,
           'success'
         );
       } else if (effectiveChannel === 'WhatsApp') {
-        showToast(`WhatsApp ouvert pour ${recall.patientName}.`, 'success');
+        showToast(`WhatsApp ouvert pour ${liveName}.`, 'success');
       } else {
-        showToast(`Appel lancé vers ${recall.patientName}.`, 'success');
+        showToast(`Appel lancé vers ${liveName}.`, 'success');
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : `Échec du rappel ${effectiveChannel}.`, 'error');
@@ -2617,14 +2976,25 @@ export const RecallsView: React.FC = () => {
                 ) : (
                   upcomingAppointments.map((apt) => {
                     const pat = patientById.get(apt.patientId);
-                    const phone = (apt.patientPhone || pat?.phone || '').trim();
+                    const liveName = resolveRecallPatientName(apt.patientId, apt.patientName);
+                    const phone = (pat?.phone || apt.patientPhone || '').trim();
                     const normalizedReminder = (apt.reminderStatus || '').toUpperCase();
                     const reminderAlreadySent =
                       normalizedReminder.startsWith('SMS') ||
                       normalizedReminder.startsWith('WHATSAPP') ||
                       normalizedReminder.startsWith('APPEL');
                     const isDueNow = isAppointmentDueForSmsReminder(apt, smsConfig.hoursBefore);
-                    const previewMsg = formatSmsReminderMessage(smsConfig.template, apt, clinicSettings);
+                    const previewMsg = formatSmsReminderMessage(
+                      smsConfig.template,
+                      {
+                        patientName: liveName,
+                        date: apt.date,
+                        startTime: apt.startTime,
+                        actType: apt.actType,
+                        practitionerName: apt.practitionerName,
+                      },
+                      clinicSettings
+                    );
                     const isRowBusy =
                       sendingAptAction === `${apt.id}:SMS` ||
                       sendingAptAction === `${apt.id}:WhatsApp` ||
@@ -2644,7 +3014,7 @@ export const RecallsView: React.FC = () => {
                             onClick={() => openPatientFile(apt.patientId)}
                             className="font-semibold text-sky-700 dark:text-sky-400 hover:underline text-left"
                           >
-                            {apt.patientName}
+                            {liveName}
                           </button>
                           <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
                             {phone || 'Tél manquant'}
@@ -2692,7 +3062,7 @@ export const RecallsView: React.FC = () => {
                                     setPendingRecallConfirm({
                                       kind: 'confirm-apt',
                                       aptId: apt.id,
-                                      patientName: apt.patientName,
+                                      patientName: liveName,
                                     })
                                   }
                                   className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
@@ -2773,7 +3143,8 @@ export const RecallsView: React.FC = () => {
                 ) : (
                   filteredRecalls.map((r) => {
                     const cleanMsg = stripRecallAppointmentTag(r.notes);
-                    const patPhone = (r.patientPhone || patientById.get(r.patientId)?.phone || '').trim();
+                    const livePatName = resolveRecallPatientName(r.patientId, r.patientName);
+                    const patPhone = (patientById.get(r.patientId)?.phone || r.patientPhone || '').trim();
                     const isBusy = busyRecallId === r.id;
                     return (
                       <tr key={r.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/50 align-top">
@@ -2784,7 +3155,7 @@ export const RecallsView: React.FC = () => {
                             className="text-left text-sky-700 dark:text-sky-400 hover:underline"
                             title="Ouvrir le dossier patient 360°"
                           >
-                            {r.patientName}
+                            {livePatName}
                           </button>
                         </td>
                         <td className="px-4 py-3 font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
@@ -2948,15 +3319,16 @@ export const RecallsView: React.FC = () => {
           <div className="my-auto w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6 shadow-xl max-h-[90dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                {editingRecall ? `Modifier Rappel — ${editingRecall.patientName}` : 'Programmer un Rappel'}
+                {editingRecall ? `Modifier Rappel — ${resolveRecallPatientName(editingRecall.patientId, editingRecall.patientName)}` : 'Programmer un Rappel'}
               </h3>
               <button
                 type="button"
+                aria-label="Fermer"
                 onClick={() => {
                   setEditingRecall(null);
                   setShowModal(false);
                 }}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
                 <X className="h-4 w-4 text-slate-400" />
               </button>
@@ -3020,7 +3392,7 @@ export const RecallsView: React.FC = () => {
                 onChange={(e) => setForm({ ...form, notes: e.target.value })}
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
               />
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap-reverse sm:flex-nowrap justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   disabled={savingRecall}
@@ -3028,14 +3400,14 @@ export const RecallsView: React.FC = () => {
                     setEditingRecall(null);
                     setShowModal(false);
                   }}
-                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   Annuler
                 </button>
                 <button
                   type="submit"
                   disabled={savingRecall}
-                  className="rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white hover:bg-sky-700 disabled:opacity-60 whitespace-nowrap"
                 >
                   {savingRecall ? 'Enregistrement...' : editingRecall ? 'Enregistrer' : 'Programmer'}
                 </button>
@@ -3054,14 +3426,14 @@ export const RecallsView: React.FC = () => {
             : pendingRecallConfirm?.kind === 'confirm-rdv-pris'
             ? `Marquer le rappel « RDV pris » ?`
             : pendingRecallConfirm?.kind === 'delete-recall'
-            ? `Supprimer le rappel de ${pendingRecallConfirm.recall.patientName} ?`
+            ? `Supprimer le rappel de ${resolveRecallPatientName(pendingRecallConfirm.recall.patientId, pendingRecallConfirm.recall.patientName)} ?`
             : 'Confirmer'
         }
         description={
           pendingRecallConfirm?.kind === 'confirm-apt'
             ? `Le rendez-vous de ${pendingRecallConfirm.patientName} passera au statut Confirmé.`
             : pendingRecallConfirm?.kind === 'confirm-rdv-pris'
-            ? `Confirmer que ${pendingRecallConfirm.recall.patientName} a repris un rendez-vous suite à cette relance ?`
+            ? `Confirmer que ${resolveRecallPatientName(pendingRecallConfirm.recall.patientId, pendingRecallConfirm.recall.patientName)} a repris un rendez-vous suite à cette relance ?`
             : pendingRecallConfirm?.kind === 'delete-recall'
             ? `Ce rappel (« ${pendingRecallConfirm.recall.reason} ») sera supprimé définitivement.`
             : ''

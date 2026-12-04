@@ -317,6 +317,7 @@ const ClinicShell: React.FC = () => {
     appointments,
     treatmentPlans,
     invoices,
+    patientFinancialsByPatient,
     openPatientFile,
     favoritePatientIds,
     toggleFavoritePatient,
@@ -522,31 +523,13 @@ const ClinicShell: React.FC = () => {
 
   const unpaidBalanceByPatient = useMemo(() => {
     const map = new Map<string, number>();
-    const csvInvoicedByPatient = new Map<string, number>();
-    for (const inv of invoices) {
-      if (inv.status === 'Annulée') continue;
-      const due = Math.max(0, Number(inv.patientShare || 0) - Number(inv.paidAmount || 0));
-      if (due > 0) {
-        map.set(inv.patientId, (map.get(inv.patientId) || 0) + due);
+    patientFinancialsByPatient.forEach((summary, patId) => {
+      if (summary.patientBalanceDue > 0.01) {
+        map.set(patId, summary.patientBalanceDue);
       }
-      if (inv.isCsvArchive) {
-        csvInvoicedByPatient.set(
-          inv.patientId,
-          (csvInvoicedByPatient.get(inv.patientId) || 0) + Number(inv.totalAmount || 0)
-        );
-      }
-    }
-    for (const p of patients) {
-      if (p.isCsvArchive && typeof p.remainingDue === 'number' && p.remainingDue > 0) {
-        const csvInvoiced = csvInvoicedByPatient.get(p.id) || 0;
-        const unInvoicedDebt = Math.max(0, p.remainingDue - csvInvoiced);
-        if (unInvoicedDebt > 0) {
-          map.set(p.id, (map.get(p.id) || 0) + unInvoicedDebt);
-        }
-      }
-    }
+    });
     return map;
-  }, [invoices, patients]);
+  }, [patientFinancialsByPatient]);
 
   const lastVisitDateByPatient = useMemo(() => {
     const today = todayISO();
@@ -1144,42 +1127,46 @@ const ClinicShell: React.FC = () => {
                   </div>
 
                   {/* Filtre par date (dernière visite ou date de création) */}
-                  <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2 shrink-0">
-                    <Calendar className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
-                    <select
-                      aria-label="Critère de filtre par date"
-                      value={quickDateField}
-                      onChange={(e) => setQuickDateField(e.target.value as 'lastVisit' | 'createdAt')}
-                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 focus:border-sky-500 focus:outline-none"
-                    >
-                      <option value="lastVisit">Dernière visite</option>
-                      <option value="createdAt">Date de création</option>
-                    </select>
-                    <input
-                      type="date"
-                      aria-label="Sélectionner une date pour filtrer les patients"
-                      value={quickDateValue}
-                      onChange={(e) => setQuickDateValue(e.target.value)}
-                      className="flex-1 min-w-0 sm:min-w-[130px] rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1 font-mono text-[11px] text-slate-800 dark:text-slate-100 focus:border-sky-500 focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setQuickDateValue(todayISO())}
-                      className="rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap"
-                    >
-                      Aujourd&apos;hui
-                    </button>
-                    {quickDateValue && (
+                  <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-1.5 border-b border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2 shrink-0">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Calendar className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
+                      <select
+                        aria-label="Critère de filtre par date"
+                        value={quickDateField}
+                        onChange={(e) => setQuickDateField(e.target.value as 'lastVisit' | 'createdAt')}
+                        className="flex-1 sm:flex-initial min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 focus:border-sky-500 focus:outline-none"
+                      >
+                        <option value="lastVisit">Dernière visite</option>
+                        <option value="createdAt">Date de création</option>
+                      </select>
+                    </div>
+                    <div className="flex items-center gap-1.5 flex-1 min-w-0">
+                      <input
+                        type="date"
+                        aria-label="Sélectionner une date pour filtrer les patients"
+                        value={quickDateValue}
+                        onChange={(e) => setQuickDateValue(e.target.value)}
+                        className="flex-1 min-w-0 sm:min-w-[130px] rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1 font-mono text-[11px] text-slate-800 dark:text-slate-100 focus:border-sky-500 focus:outline-none"
+                      />
                       <button
                         type="button"
-                        onClick={() => setQuickDateValue('')}
-                        aria-label="Réinitialiser le filtre de date"
-                        title="Effacer la date"
-                        className="rounded-md p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200"
+                        onClick={() => setQuickDateValue(todayISO())}
+                        className="rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
                       >
-                        <X className="h-3.5 w-3.5" />
+                        Aujourd&apos;hui
                       </button>
-                    )}
+                      {quickDateValue && (
+                        <button
+                          type="button"
+                          onClick={() => setQuickDateValue('')}
+                          aria-label="Réinitialiser le filtre de date"
+                          title="Effacer la date"
+                          className="min-h-[30px] min-w-[30px] flex items-center justify-center rounded-md p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200 shrink-0"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {quickSearchMatches.length > 0 ? (
@@ -1188,6 +1175,8 @@ const ClinicShell: React.FC = () => {
                       className="divide-y divide-slate-100 dark:divide-slate-800 flex-1 min-h-0 max-h-80 overflow-y-auto overscroll-contain"
                     >
                       {quickSearchMatches.map((pat) => {
+                        const patDisplayName =
+                          pat.fullName || `${pat.firstName || ''} ${pat.lastName || ''}`.trim();
                         const isFavorite = favoritePatientIds.includes(pat.id);
                         const isInCare = inCarePatientIds.has(pat.id);
                         const unpaidDue = unpaidBalanceByPatient.get(pat.id) || 0;
@@ -1232,7 +1221,7 @@ const ClinicShell: React.FC = () => {
                               className="flex-1 min-w-0 text-left space-y-0.5"
                             >
                               <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                                {pat.firstName} {pat.lastName}
+                                {patDisplayName}
                               </p>
                               <p className="flex items-center gap-1 text-[11px] text-slate-600 dark:text-slate-300 truncate">
                                 <Clock className="h-3 w-3 text-slate-400 dark:text-slate-500 shrink-0" />
@@ -1281,7 +1270,7 @@ const ClinicShell: React.FC = () => {
                                   const rect = e.currentTarget.getBoundingClientRect();
                                   setHoveredBookingTooltip({
                                     patientId: pat.id,
-                                    patientName: `${pat.firstName} ${pat.lastName}`,
+                                    patientName: patDisplayName,
                                     top: rect.top,
                                     bottom: rect.bottom,
                                     right: Math.max(12, window.innerWidth - rect.right),
@@ -1293,7 +1282,7 @@ const ClinicShell: React.FC = () => {
                                   const rect = e.currentTarget.getBoundingClientRect();
                                   setHoveredBookingTooltip({
                                     patientId: pat.id,
-                                    patientName: `${pat.firstName} ${pat.lastName}`,
+                                    patientName: patDisplayName,
                                     top: rect.top,
                                     bottom: rect.bottom,
                                     right: Math.max(12, window.innerWidth - rect.right),
@@ -1507,10 +1496,16 @@ const ClinicShell: React.FC = () => {
                 type="button"
                 onClick={() => setMobileMenuOpen(true)}
                 aria-label="Profil et paramètres rapides"
-                className="h-9 w-9 sm:h-8 sm:w-8 rounded-full bg-[#163B63] dark:bg-sky-600 text-white font-bold text-xs flex items-center justify-center shrink-0 lg:pointer-events-none"
+                className="lg:hidden h-9 w-9 sm:h-8 sm:w-8 rounded-full bg-[#163B63] dark:bg-sky-600 text-white font-bold text-xs flex items-center justify-center shrink-0"
               >
                 {initials || 'DR'}
               </button>
+              <div
+                aria-hidden="true"
+                className="hidden lg:flex h-8 w-8 rounded-full bg-[#163B63] dark:bg-sky-600 text-white font-bold text-xs items-center justify-center shrink-0 select-none"
+              >
+                {initials || 'DR'}
+              </div>
               <div className="hidden sm:block leading-tight max-w-[130px]">
                 <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
                   {staffProfile.displayName}

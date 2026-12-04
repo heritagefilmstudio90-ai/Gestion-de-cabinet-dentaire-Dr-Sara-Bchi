@@ -65,6 +65,15 @@ import {
 import { fetchSystemHealth, sendSmsViaGateway, sendWhatsAppViaGateway } from '../lib/smsGateway';
 import { loadAllCabinetCsvData, CabinetCsvBundle } from '../lib/cabinetCsvData';
 import {
+  buildUnifiedPatientActs,
+  computePatientFinancialSummary,
+  PatientFinancialSummary,
+} from '../lib/patientFinancials';
+import {
+  extractTimestampSignature,
+  mergeSyncedPatients,
+} from '../lib/patientDirectoryFilters';
+import {
   ActivityCategory,
   ActivityLogEntry,
   AdminDocument,
@@ -213,6 +222,11 @@ interface ClinicContextValue {
   upsertCsvClinicalActOverride: (act: PatientClinicalAct) => void;
   markCsvClinicalActDeleted: (actId: string) => void;
   fetchClinicalNotesForExport: () => Promise<ClinicalNote[]>;
+  clinicalNotesByPatient: Record<string, ClinicalNote[]>;
+  setPatientClinicalNotes: (patientId: string, notes: ClinicalNote[]) => void;
+  refreshPatientClinicalNotes: (patientId: string) => Promise<void>;
+  touchPatientUpdatedAt: (patientId: string) => Promise<void>;
+  patientFinancialsByPatient: Map<string, PatientFinancialSummary>;
   favoritePatientIds: string[];
   toggleFavoritePatient: (patientId: string) => void;
   gatewayCapabilities: {
@@ -424,6 +438,11 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const syncedCsvPatientIdsRef = useRef<Set<string>>(new Set());
   const syncedCsvInvoiceIdsRef = useRef<Set<string>>(new Set());
+  const loadedClinicalNotesSyncRef = useRef<Map<string, string>>(new Map());
+  const fsPatientsRef = useRef<Patient[]>([]);
+  fsPatientsRef.current = fsPatients;
+  const [clinicalSyncEpoch, setClinicalSyncEpoch] = useState(0);
+  const [clinicalNotesByPatient, setClinicalNotesByPatient] = useState<Record<string, ClinicalNote[]>>({});
   const [pendingMap, setPendingMap] = useState<Record<string, boolean>>({});
   const [syncErrorLogs, setSyncErrorLogs] = useState<SyncErrorLog[]>([]);
   const [favoritePatientIds, setFavoritePatientIds] = useState<string[]>([]);
@@ -677,6 +696,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setFsInventory([]);
       setFsStockMovements([]);
       setAdminDocuments([]);
+      setClinicalNotesByPatient({});
       setPendingMap({});
       setSyncErrorLogs([]);
       setFavoritePatientIds([]);
@@ -685,6 +705,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setToastMessage(null);
       syncedCsvPatientIdsRef.current.clear();
       syncedCsvInvoiceIdsRef.current.clear();
+      loadedClinicalNotesSyncRef.current.clear();
       dispatchedSmsAptIdsRef.current.clear();
     };
 
@@ -779,12 +800,34 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       });
     };
 
+    let lastWakeRefreshAt = Date.now();
+    const triggerWakeSync = () => {
+      if (disposed) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      const now = Date.now();
+      if (now - lastWakeRefreshAt < 15_000) return;
+      lastWakeRefreshAt = now;
+      loadedClinicalNotesSyncRef.current.clear();
+      setClinicalSyncEpoch((prev) => prev + 1);
+      void resyncFirestoreNetwork({ forceReset: false });
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        triggerWakeSync();
+      }
+    };
+
     window.addEventListener('offline', handleOffline);
     window.addEventListener('online', handleOnline);
+    window.addEventListener('focus', triggerWakeSync);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
       disposed = true;
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('online', handleOnline);
+      window.removeEventListener('focus', triggerWakeSync);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [activeSessionUid]);
 
@@ -1115,7 +1158,11 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const patients = useMemo(() => {
     if (!hasValidSession || !user) return [];
-    let list = mergeCollection('patients', csvBundle?.patients || [], fsPatients);
+    let list = mergeSyncedPatients(
+      csvBundle?.patients || [],
+      fsPatients,
+      deletedCsvIds.patients || []
+    );
     if (activeRole === 'collaborateur') {
       list = list.filter((p) => p.assignedPractitionerId === user.uid);
     } else if (activeRole === 'assistant') {
@@ -1134,7 +1181,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
       return (a.fileNumber || '').localeCompare(b.fileNumber || '', 'fr');
     });
-  }, [hasValidSession, user, activeRole, mergeCollection, csvBundle, fsPatients]);
+  }, [hasValidSession, user, activeRole, csvBundle, fsPatients, deletedCsvIds]);
 
   const appointments = useMemo(() => {
     if (!hasValidSession || !user) return [];
@@ -1267,6 +1314,169 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (!hasValidSession || (activeRole !== 'titulaire' && activeRole !== 'assistant')) return [];
     return fsStockMovements;
   }, [hasValidSession, activeRole, fsStockMovements]);
+
+  const setPatientClinicalNotes = useCallback((patientId: string, notes: ClinicalNote[]) => {
+    if (!patientId) return;
+    const matchedPatient = fsPatientsRef.current.find((p) => p.id === patientId);
+    const sig = extractTimestampSignature(matchedPatient?.updatedAt) || '__initial__';
+    loadedClinicalNotesSyncRef.current.set(patientId, sig);
+    setClinicalNotesByPatient((prev) => ({
+      ...prev,
+      [patientId]: notes,
+    }));
+  }, []);
+
+  const touchPatientUpdatedAt = useCallback(
+    async (patientId: string) => {
+      if (!hasValidSession || !patientId) return;
+      try {
+        await updateDoc(doc(db, 'patients', patientId), {
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // Ignore silently when patient doc is not yet materialized or outside role update permissions
+      }
+    },
+    [hasValidSession]
+  );
+
+  const refreshPatientClinicalNotes = useCallback(
+    async (patientId: string) => {
+      if (!hasValidSession || !patientId) return;
+      try {
+        const snap = await getDocs(
+          query(
+            collection(db, 'patients', patientId, 'clinicalNotes'),
+            where('patientId', '==', patientId)
+          )
+        );
+        const notes = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<ClinicalNote, 'id'>) }))
+          .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+        setPatientClinicalNotes(patientId, notes);
+      } catch {
+        // Ignore if offline or patient has no synced clinicalNotes yet
+      }
+    },
+    [hasValidSession, setPatientClinicalNotes]
+  );
+
+  // Hydrate and re-synchronize clinicalNotes whenever Firestore-backed patients are added or updated
+  // (touching parent patient updatedAt on clinical act/payment changes wakes this on all connected devices).
+  useEffect(() => {
+    if (!hasValidSession || !activeSessionUid || activeRole === 'assistant' || fsPatients.length === 0) {
+      return;
+    }
+    const scopedPatients =
+      actualRole === 'collaborateur'
+        ? fsPatients.filter((p) => p.assignedPractitionerId === activeSessionUid)
+        : fsPatients;
+    const pendingPatients = scopedPatients
+      .filter((p) => p.active !== false)
+      .map((p) => ({
+        id: p.id,
+        sig: extractTimestampSignature(p.updatedAt) || '__initial__',
+      }))
+      .filter((entry) => loadedClinicalNotesSyncRef.current.get(entry.id) !== entry.sig);
+
+    if (pendingPatients.length === 0) return;
+
+    let cancelled = false;
+
+    (async () => {
+      const BATCH_SIZE = 8;
+      for (let i = 0; i < pendingPatients.length; i += BATCH_SIZE) {
+        if (cancelled) return;
+        const batch = pendingPatients.slice(i, i + BATCH_SIZE);
+        const settled = await Promise.allSettled(
+          batch.map((entry) =>
+            getDocs(
+              query(
+                collection(db, 'patients', entry.id, 'clinicalNotes'),
+                where('patientId', '==', entry.id)
+              )
+            ).then((snap) => ({
+              patId: entry.id,
+              notes: snap.docs
+                .map((d) => ({ id: d.id, ...(d.data() as Omit<ClinicalNote, 'id'>) }))
+                .sort((a, b) => (b.date || '').localeCompare(a.date || '')),
+            }))
+          )
+        );
+        if (cancelled) return;
+        const batchUpdates: Record<string, ClinicalNote[]> = {};
+        for (let idx = 0; idx < settled.length; idx++) {
+          const res = settled[idx];
+          const entry = batch[idx];
+          if (res.status === 'fulfilled' && entry) {
+            batchUpdates[res.value.patId] = res.value.notes;
+            loadedClinicalNotesSyncRef.current.set(entry.id, entry.sig);
+          }
+        }
+        if (Object.keys(batchUpdates).length > 0) {
+          setClinicalNotesByPatient((prev) => ({ ...prev, ...batchUpdates }));
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [hasValidSession, activeSessionUid, activeRole, actualRole, fsPatients, clinicalSyncEpoch]);
+
+  const patientFinancialsByPatient = useMemo(() => {
+    const map = new Map<string, PatientFinancialSummary>();
+    if (!hasValidSession || !user || activeRole === 'assistant') {
+      return map;
+    }
+
+    const actsByPat = new Map<string, PatientClinicalAct[]>();
+    for (const act of clinicalActs) {
+      const arr = actsByPat.get(act.patientId);
+      if (arr) arr.push(act);
+      else actsByPat.set(act.patientId, [act]);
+    }
+
+    const invsByPat = new Map<string, Invoice[]>();
+    for (const inv of invoices) {
+      const arr = invsByPat.get(inv.patientId);
+      if (arr) arr.push(inv);
+      else invsByPat.set(inv.patientId, [inv]);
+    }
+
+    const paysByPat = new Map<string, Payment[]>();
+    for (const pay of payments) {
+      const arr = paysByPat.get(pay.patientId);
+      if (arr) arr.push(pay);
+      else paysByPat.set(pay.patientId, [pay]);
+    }
+
+    for (const pat of patients) {
+      const patNotes = clinicalNotesByPatient[pat.id] || [];
+      const patCsvActs = actsByPat.get(pat.id) || [];
+      const patInvoices = invsByPat.get(pat.id) || [];
+      const patPayments = paysByPat.get(pat.id) || [];
+      const unified = buildUnifiedPatientActs({
+        patient: pat,
+        clinicalNotes: patNotes,
+        csvClinicalActs: patCsvActs,
+        invoices: patInvoices,
+        payments: patPayments,
+        fallbackPractitionerId: user.uid,
+      });
+      map.set(
+        pat.id,
+        computePatientFinancialSummary({
+          patient: pat,
+          unifiedActs: unified,
+          invoices: patInvoices,
+          payments: patPayments,
+        })
+      );
+    }
+
+    return map;
+  }, [hasValidSession, user, activeRole, patients, clinicalActs, clinicalNotesByPatient, invoices, payments]);
 
   const resolveNonAssistantPractitionerUid = useCallback(
     (fallback?: string) => {
@@ -1540,8 +1750,9 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   }, [activityStorageKey]);
 
-  // Real-time cross-tab synchronization for favorites and activity journal
+  // Real-time cross-tab synchronization for favorites, activity journal, and CSV tombstones
   useEffect(() => {
+    const deletedCsvStorageKey = user ? `dentaflow_csv_deleted_${user.uid}` : null;
     const handleStorageSync = (e: StorageEvent) => {
       if (!e.key || e.newValue === null) return;
       if (favoritesStorageKey && e.key === favoritesStorageKey) {
@@ -1565,10 +1776,20 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           // Ignore malformed JSON
         }
       }
+      if (deletedCsvStorageKey && e.key === deletedCsvStorageKey) {
+        try {
+          const parsed = JSON.parse(e.newValue);
+          if (parsed && typeof parsed === 'object') {
+            setDeletedCsvIds(parsed as Record<string, string[]>);
+          }
+        } catch {
+          // Ignore malformed JSON
+        }
+      }
     };
     window.addEventListener('storage', handleStorageSync);
     return () => window.removeEventListener('storage', handleStorageSync);
-  }, [favoritesStorageKey, activityStorageKey]);
+  }, [user, favoritesStorageKey, activityStorageKey]);
 
   // Seed initial readable clinic operations once on a fresh session from loaded Firestore records
   useEffect(() => {
@@ -2022,14 +2243,17 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
       case 'payments': {
         const amt = num('amount');
+        const existing = payments.find((p) => p.id === id);
         return {
           category: 'facturation',
-          title: `Paiement enregistré : ${str('receiptNumber') || 'Reçu'}`,
-          detail: [str('patientName'), amt !== undefined ? `${amt.toLocaleString('fr-FR')} MAD` : '', str('method')]
+          title: isCreate
+            ? `Paiement enregistré : ${str('receiptNumber') || 'Reçu'}`
+            : `Paiement modifié : ${str('receiptNumber') || existing?.receiptNumber || 'Reçu'}`,
+          detail: [str('patientName') || existing?.patientName, amt !== undefined ? `${amt.toLocaleString('fr-FR')} MAD` : '', str('method')]
             .filter(Boolean)
             .join(' · '),
           section: 'payments',
-          patientId: str('patientId') || undefined,
+          patientId: str('patientId') || existing?.patientId || undefined,
         };
       }
       case 'labOrders': {
@@ -2112,7 +2336,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return null;
     }
     },
-    [patients, appointments, treatmentPlans, invoices, labOrders]
+    [patients, appointments, treatmentPlans, invoices, payments, labOrders]
   );
 
   const projectWriteDataForRole = useCallback(
@@ -2242,16 +2466,16 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           return pickKeys(['paidAmount', 'insurancePaidAmount', 'status', 'insuranceClaimStatus', 'dueDate']);
         }
         case 'payments': {
+          if (actualRole !== 'titulaire' && actualRole !== 'secretaire') {
+            throw new Error('Encaissement ou modification réservé au Titulaire ou au Secrétariat.');
+          }
           if (isCreate) {
-            if (actualRole !== 'titulaire' && actualRole !== 'secretaire') {
-              throw new Error('Encaissement réservé au Titulaire ou au Secrétariat.');
-            }
             return rawData;
           }
-          if (actualRole !== 'titulaire') {
-            throw new Error('Modification d’un paiement réservée au Praticien Titulaire.');
-          }
-          return pickKeys(['date', 'method', 'chequeNumber', 'bankName', 'chequeDepositDate', 'notes', 'patientName']);
+          return pickKeys([
+            'amount', 'payerType', 'isAdvance', 'date', 'method',
+            'chequeNumber', 'bankName', 'chequeDepositDate', 'notes', 'remainingBalance', 'patientName',
+          ]);
         }
         case 'labOrders': {
           if (isCreate) {
@@ -2491,14 +2715,60 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               const fallbackInv =
                 fsInvoices.find((i) => i.patientId === merged.patientId && i.status !== 'Annulée') ||
                 csvBundle?.invoices.find((i) => i.patientId === merged.patientId && i.status !== 'Annulée');
-              if (!fallbackInv) {
+              if (fallbackInv) {
+                merged.invoiceId = fallbackInv.id;
+              } else if (typeof merged.patientId === 'string' && merged.patientId) {
+                const autoInvId = `csv_inv_auto_${merged.patientId}`.slice(0, 128);
+                const autoInvRef = doc(db, 'invoices', autoInvId);
+                const autoInvSnap = await getDoc(autoInvRef);
+                if (!autoInvSnap.exists()) {
+                  await ensureCsvPatientSynced(merged.patientId);
+                  const payAmount = Math.max(0, Number(merged.amount || 0));
+                  const actLabel = String(merged.actName || 'Régularisation archive').trim().slice(0, 150) || 'Régularisation archive';
+                  const issueDate = String(merged.date || todayISO()).trim().slice(0, 20) || todayISO();
+                  const cleanAutoInv = sanitizeFirestorePayload('invoices', {
+                    invoiceNumber: `ARC-${autoInvId.slice(-6).toUpperCase()}`.slice(0, 40),
+                    patientId: merged.patientId,
+                    patientName: String(merged.patientName || 'Patient').trim().slice(0, 150) || 'Patient',
+                    practitionerId: String(merged.practitionerId || user?.uid || ''),
+                    practitionerName: String(merged.practitionerName || 'Dr. Sara Bchi').trim().slice(0, 120),
+                    planId: '',
+                    actId: String(merged.actIdRef || '').slice(0, 128),
+                    issueDate,
+                    dueDate: issueDate,
+                    items: [
+                      {
+                        actCode: String(merged.actCode || 'ARC').slice(0, 30) || 'ARC',
+                        actName: actLabel,
+                        quantity: 1,
+                        unitPrice: payAmount,
+                        total: payAmount,
+                      },
+                    ],
+                    totalAmount: payAmount,
+                    insuranceType: 'Aucune',
+                    insuranceShare: 0,
+                    patientShare: payAmount,
+                    paidAmount: payAmount,
+                    insurancePaidAmount: 0,
+                    status: 'Payée',
+                    insuranceClaimStatus: 'Aucune',
+                    createdBy: user?.uid || String(merged.createdBy || ''),
+                  });
+                  await setDoc(autoInvRef, {
+                    ...cleanAutoInv,
+                    createdAt: serverTimestamp(),
+                    updatedAt: serverTimestamp(),
+                  });
+                }
+                merged.invoiceId = autoInvId;
+              } else {
                 throw new Error(
                   "Ce paiement d'archive n'est rattaché à aucune facture émise pour ce patient."
                 );
               }
-              merged.invoiceId = fallbackInv.id;
             }
-            if (typeof merged.invoiceId === 'string' && merged.invoiceId.startsWith('csv_inv_')) {
+            if (typeof merged.invoiceId === 'string' && merged.invoiceId.startsWith('csv_inv_') && !merged.invoiceId.startsWith('csv_inv_auto_')) {
               await ensureCsvInvoiceSynced(merged.invoiceId);
             }
           }
@@ -2565,9 +2835,17 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (collectionName === 'clinicalActs' && id.startsWith('csv_')) {
         markCsvClinicalActDeleted(id);
       } else if (id.startsWith('csv_')) {
-        const snap = await getDoc(doc(db, collectionName, id));
-        if (snap.exists()) {
-          await deleteDoc(doc(db, collectionName, id));
+        if (collectionName === 'patients' && id.startsWith('csv_pat_')) {
+          await ensureCsvPatientSynced(id);
+          await updateDoc(doc(db, 'patients', id), {
+            active: false,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          const snap = await getDoc(doc(db, collectionName, id));
+          if (snap.exists()) {
+            await deleteDoc(doc(db, collectionName, id));
+          }
         }
         setDeletedCsvIds((prev) => {
           const current = prev[collectionName] || [];
@@ -2609,7 +2887,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       });
     }
     },
-    [hasValidSession, actualRole, user, logActivity, markCsvClinicalActDeleted]
+    [hasValidSession, actualRole, user, ensureCsvPatientSynced, logActivity, markCsvClinicalActDeleted]
   );
 
   const incrementCounter = useCallback(
@@ -2876,7 +3154,14 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       const smsCfg = resolveSmsReminderSettings(currentSettings);
       const linkedPatient = currentPatients.find((p) => p.id === apt.patientId);
-      const phone = (apt.patientPhone || linkedPatient?.phone || '').trim().slice(0, 40);
+      const livePatientName = (
+        linkedPatient?.fullName ||
+        (linkedPatient ? `${linkedPatient.firstName || ''} ${linkedPatient.lastName || ''}`.trim() : '') ||
+        apt.patientName
+      )
+        .trim()
+        .slice(0, 150);
+      const phone = (linkedPatient?.phone || apt.patientPhone || '').trim().slice(0, 40);
       if (!phone) {
         if (!isAuto) {
           throw new Error('Aucun numéro de téléphone enregistré pour ce patient.');
@@ -2890,10 +3175,14 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       const nowIso = new Date().toISOString().slice(0, 38);
       const customText = options?.customMessage?.trim();
+      const aptForMessage =
+        livePatientName && livePatientName !== apt.patientName
+          ? { ...apt, patientName: livePatientName, patientPhone: phone }
+          : { ...apt, patientPhone: phone };
       const message = (
         customText && customText.length > 0
           ? customText
-          : formatSmsReminderMessage(smsCfg.template, apt, currentSettings)
+          : formatSmsReminderMessage(smsCfg.template, aptForMessage, currentSettings)
       ).slice(0, 900);
 
       const canUpdateAptReminderStatus =
@@ -2922,7 +3211,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           const gatewayRes = await sendSmsViaGateway({
             to: phone,
             message,
-            patientName: apt.patientName,
+            patientName: livePatientName,
             appointmentId: apt.id,
             clinicName: currentSettings?.clinicName,
           });
@@ -3154,7 +3443,14 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       } = latestSmsStateRef.current;
       const effectiveChannel = channelOverride || recall.channel || 'SMS';
       const linkedPatient = currentPatients.find((p) => p.id === recall.patientId);
-      const phone = (recall.patientPhone || linkedPatient?.phone || '').trim().slice(0, 40);
+      const livePatientName = (
+        linkedPatient?.fullName ||
+        (linkedPatient ? `${linkedPatient.firstName || ''} ${linkedPatient.lastName || ''}`.trim() : '') ||
+        recall.patientName
+      )
+        .trim()
+        .slice(0, 150);
+      const phone = (linkedPatient?.phone || recall.patientPhone || '').trim().slice(0, 40);
       if (!phone) {
         throw new Error('Numéro de téléphone du patient manquant.');
       }
@@ -3164,7 +3460,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const existingNote = stripRecallAppointmentTag(recall.notes);
       const fallbackMessage =
         existingNote ||
-        `Bonjour ${recall.patientName}, rappel du ${clinicName} : ${recall.reason} (prévu le ${formatDateFR(recall.dueDate)}). Tél : ${clinicPhone}`;
+        `Bonjour ${livePatientName}, rappel du ${clinicName} : ${recall.reason} (prévu le ${formatDateFR(recall.dueDate)}). Tél : ${clinicPhone}`;
 
       const nowIso = new Date().toISOString().slice(0, 38);
 
@@ -3181,7 +3477,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const gatewayRes = await sendSmsViaGateway({
           to: phone,
           message: fallbackMessage,
-          patientName: recall.patientName,
+          patientName: livePatientName,
           clinicName,
         });
 
@@ -3225,7 +3521,7 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const waGatewayRes = await sendWhatsAppViaGateway({
           to: phone,
           message: fallbackMessage,
-          patientName: recall.patientName,
+          patientName: livePatientName,
           appointmentDate: formatDateFR(recall.dueDate),
           actType: recall.reason,
           clinicName,
@@ -3588,6 +3884,11 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       upsertCsvClinicalActOverride,
       markCsvClinicalActDeleted,
       fetchClinicalNotesForExport,
+      clinicalNotesByPatient,
+      setPatientClinicalNotes,
+      refreshPatientClinicalNotes,
+      touchPatientUpdatedAt,
+      patientFinancialsByPatient,
       favoritePatientIds,
       toggleFavoritePatient,
       gatewayCapabilities,
@@ -3667,6 +3968,11 @@ export const ClinicProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       upsertCsvClinicalActOverride,
       markCsvClinicalActDeleted,
       fetchClinicalNotesForExport,
+      clinicalNotesByPatient,
+      setPatientClinicalNotes,
+      refreshPatientClinicalNotes,
+      touchPatientUpdatedAt,
+      patientFinancialsByPatient,
       favoritePatientIds,
       toggleFavoritePatient,
       gatewayCapabilities,

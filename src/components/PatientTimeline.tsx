@@ -130,16 +130,26 @@ export const PatientTimeline: React.FC<PatientTimelineProps> = ({
   const allEntries = useMemo<TimelineEntry[]>(() => {
     const entries: TimelineEntry[] = [];
 
+    const actNameById = new Map<string, string>();
+    clinicalActs.forEach((a) => actNameById.set(a.id, a.actName));
+    clinicalNotes.forEach((n) => actNameById.set(n.id, n.actName));
+
     // 1. Clinical Notes
     clinicalNotes.forEach((n) => {
+      const parentLabel = n.parentActId ? actNameById.get(n.parentActId) : undefined;
       entries.push({
         id: `note-${n.id}`,
         category: 'act',
         dateSort: normalizeSortKey(n.date),
         dateLabel: formatDateFR(n.date),
-        typeLabel: 'Note clinique',
+        typeLabel: n.parentActId ? 'Sous-acte clinique' : 'Note clinique',
         title: n.actName,
         subtitle: [
+          n.parentActId
+            ? parentLabel
+              ? `Sous-acte de : ${parentLabel}`
+              : 'Sous-acte'
+            : null,
           n.tooth ? `Dent #${n.tooth}` : null,
           n.faces ? `Faces ${n.faces}` : null,
           n.practitionerName,
@@ -257,7 +267,14 @@ export const PatientTimeline: React.FC<PatientTimelineProps> = ({
       const itemsText =
         pl.rawActsText ||
         (pl.items || [])
-          .map((it) => `Dent ${it.tooth || '—'} : ${it.actName} (${formatMAD(it.unitPrice * it.quantity - it.discount)})`)
+          .map(
+            (it) =>
+              `Dent ${it.tooth || '—'} : ${it.actName}${
+                canViewFinancialTotals
+                  ? ` (${formatMAD(it.unitPrice * it.quantity - it.discount)})`
+                  : ''
+              }`
+          )
           .join('\n');
       entries.push({
         id: `plan-${pl.id}`,
@@ -524,31 +541,31 @@ export const PatientTimeline: React.FC<PatientTimelineProps> = ({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+          <div className="relative flex-1 sm:flex-initial min-w-0">
             <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Filtrer (dent, acte, réf...)"
-              className="w-52 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 pl-8 pr-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:bg-white dark:focus:bg-slate-800 focus:border-sky-500 focus:outline-none"
+              className="w-full sm:w-52 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 pl-8 pr-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:bg-white dark:focus:bg-slate-800 focus:border-sky-500 focus:outline-none"
             />
           </div>
 
           <button
             type="button"
             onClick={() => setSortOrder((prev) => (prev === 'desc' ? 'asc' : 'desc'))}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
           >
-            <ArrowDownUp className="h-3.5 w-3.5 text-slate-500" />
+            <ArrowDownUp className="h-3.5 w-3.5 text-slate-500 shrink-0" />
             <span>{sortOrder === 'desc' ? 'Plus récents' : 'Plus anciens'}</span>
           </button>
         </div>
       </div>
 
       {/* Category Filter Bar */}
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-100 dark:border-slate-800 pb-3">
+      <div className="flex flex-nowrap sm:flex-wrap items-center gap-1.5 border-b border-slate-100 dark:border-slate-800 pb-3 overflow-x-auto max-w-full scrollbar-none">
         {filterOptions.map((opt) => {
           const active = categoryFilter === opt.id;
           return (
@@ -556,7 +573,7 @@ export const PatientTimeline: React.FC<PatientTimelineProps> = ({
               key={opt.id}
               type="button"
               onClick={() => setCategoryFilter(opt.id)}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 active
                   ? 'bg-[#163B63] dark:bg-sky-600 text-white'
                   : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200/80 dark:hover:bg-slate-700'

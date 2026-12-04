@@ -203,9 +203,9 @@ export const OdontogramQuoteModal: React.FC<OdontogramQuoteModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-slate-900/60 dark:bg-black/75 p-3 sm:p-4 pt-safe pb-safe overflow-y-auto">
-      <div className="my-auto w-full max-w-4xl rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden max-h-[92dvh] overflow-y-auto">
+      <div className="my-auto w-full max-w-4xl flex flex-col rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden max-h-[90dvh]">
         {/* Modal Header */}
-        <div className="flex items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 px-6 py-4">
+        <div className="flex items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 py-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-400 shrink-0">
               <FileText className="h-4 w-4" />
@@ -221,14 +221,15 @@ export const OdontogramQuoteModal: React.FC<OdontogramQuoteModalProps> = ({
           </div>
           <button
             type="button"
+            aria-label="Fermer"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="p-6 space-y-5 max-h-[75vh] overflow-y-auto text-xs">
+        <div className="p-4 sm:p-6 space-y-5 flex-1 min-h-0 overflow-y-auto overscroll-contain text-xs">
           {/* Quote Title + Bulk Act Selector */}
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3.5">
             <div className="md:col-span-6">
@@ -243,7 +244,7 @@ export const OdontogramQuoteModal: React.FC<OdontogramQuoteModalProps> = ({
               />
             </div>
 
-            <div className="md:col-span-6 flex items-end gap-2">
+            <div className="md:col-span-6 flex flex-col sm:flex-row sm:items-end gap-2">
               <div className="flex-1 min-w-0">
                 <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
                   Appliquer un même acte à toutes les dents
@@ -251,7 +252,7 @@ export const OdontogramQuoteModal: React.FC<OdontogramQuoteModalProps> = ({
                 <select
                   value={bulkActId}
                   onChange={(e) => setBulkActId(e.target.value)}
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-slate-900 dark:text-slate-100"
+                  className="w-full min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-slate-900 dark:text-slate-100"
                 >
                   {actsCatalog.map((a) => (
                     <option key={a.id} value={a.id}>
@@ -263,7 +264,7 @@ export const OdontogramQuoteModal: React.FC<OdontogramQuoteModalProps> = ({
               <button
                 type="button"
                 onClick={applyActToAllRows}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap"
+                className="w-full sm:w-auto min-h-[38px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
               >
                 <Layers className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
                 <span>Appliquer à tout</span>
@@ -461,22 +462,22 @@ export const OdontogramQuoteModal: React.FC<OdontogramQuoteModalProps> = ({
         </div>
 
         {/* Footer Actions */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900 px-6 py-4">
+        <div className="shrink-0 flex flex-wrap-reverse sm:flex-nowrap items-center justify-between gap-2 sm:gap-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900 px-4 sm:px-6 py-4">
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+            className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
           >
             Annuler
           </button>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="w-full sm:w-auto flex flex-wrap-reverse sm:flex-nowrap items-center gap-2">
             <button
               type="button"
               disabled={items.length === 0 || saving}
               onClick={() => onPrintOnly(title.trim() || defaultTitle, items)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50"
+              className="w-full sm:w-auto min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 whitespace-nowrap"
             >
-              <Printer className="h-3.5 w-3.5" />
+              <Printer className="h-3.5 w-3.5 shrink-0" />
               <span>Imprimer l&apos;aperçu A4</span>
             </button>
             {canSaveQuote && (
@@ -484,9 +485,9 @@ export const OdontogramQuoteModal: React.FC<OdontogramQuoteModalProps> = ({
                 type="button"
                 disabled={items.length === 0 || saving}
                 onClick={handleSaveAndPrint}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#163B63] dark:bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-[#0F2C4C] dark:hover:bg-sky-500 disabled:opacity-50"
+                className="w-full sm:w-auto min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#163B63] dark:bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-[#0F2C4C] dark:hover:bg-sky-500 disabled:opacity-50 whitespace-nowrap"
               >
-                <Check className="h-3.5 w-3.5" />
+                <Check className="h-3.5 w-3.5 shrink-0" />
                 <span>{saving ? 'Enregistrement...' : 'Enregistrer le devis & Imprimer'}</span>
               </button>
             )}
